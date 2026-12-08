@@ -17,6 +17,7 @@
 
 #include "ScriptMgr.h"
 #include "Chat.h"
+#include "ChatPackets.h"
 #include "DatabaseEnv.h"
 #include "Item.h"
 #include "Language.h"
@@ -92,7 +93,7 @@ public:
         /// @todo Fix poor design
         CharacterDatabaseTransaction trans = CharacterDatabase.BeginTransaction();
         MailDraft(subject, text)
-            .SendMailTo(trans, MailReceiver(target, targetGuid.GetCounter()), sender);
+            .SendMailTo(trans, MailReceiver(target, targetGuid.GetCounter()), sender, MAIL_CHECK_MASK_NOT_RETURNABLE);
 
         CharacterDatabase.CommitTransaction(trans);
 
@@ -162,7 +163,7 @@ public:
             }
 
             uint32 itemCount = itemCountStr ? atoi(itemCountStr) : 1;
-            if (itemCount < 1 || (item_proto->MaxCount > 0 && itemCount > uint32(item_proto->MaxCount)))
+            if (itemCount < 1 || (item_proto->GetMaxCount() > 0 && itemCount > uint32(item_proto->GetMaxCount())))
             {
                 handler->PSendSysMessage(LANG_COMMAND_INVALID_ITEM_COUNT, itemCount, *itemId);
                 handler->SetSentErrorMessage(true);
@@ -202,7 +203,7 @@ public:
             }
         }
 
-        draft.SendMailTo(trans, MailReceiver(receiver, receiverGuid.GetCounter()), sender);
+        draft.SendMailTo(trans, MailReceiver(receiver, receiverGuid.GetCounter()), sender, MAIL_CHECK_MASK_NOT_RETURNABLE);
         CharacterDatabase.CommitTransaction(trans);
 
         std::string nameLink = handler->playerLink(receiverName);
@@ -221,7 +222,7 @@ public:
 
         MailDraft(subject, text)
             .AddMoney(money)
-            .SendMailTo(trans, MailReceiver(receiver.GetConnectedPlayer(), receiver.GetGUID().GetCounter()), sender);
+            .SendMailTo(trans, MailReceiver(receiver.GetConnectedPlayer(), receiver.GetGUID().GetCounter()), sender, MAIL_CHECK_MASK_NOT_RETURNABLE);
 
         CharacterDatabase.CommitTransaction(trans);
 
@@ -250,9 +251,8 @@ public:
         }
 
         /// - Send the message
-        // Use SendAreaTriggerMessage for fastest delivery.
-        player->GetSession()->SendAreaTriggerMessage("%s", msgStr);
-        player->GetSession()->SendAreaTriggerMessage("|cffff0000[Message from administrator]:|r");
+        player->GetSession()->SendNotification("%s", msgStr);
+        player->GetSession()->SendNotification("|cffff0000[Message from administrator]:|r");
 
         // Confirmation message
         std::string nameLink = handler->GetNameLink(player);
@@ -284,19 +284,16 @@ public:
     /// 🔥 핵심 (entry, counter 둘다 필요)
     ObjectGuid senderGuid = ObjectGuid::Create<HighGuid::Unit>(1, 1);
 
-    WorldPacket data;
-    ChatHandler::BuildChatPacket(
-        data,
-        CHAT_MSG_MONSTER_WHISPER,
-        LANG_UNIVERSAL,
-        senderGuid,
-        player->GetGUID(),
-        message,
-        CHAT_TAG_NONE,
-        "GM"
-    );
+    WorldPackets::Chat::Chat packet;
+    packet.SlashCmd = CHAT_MSG_MONSTER_WHISPER;
+    packet._Language = LANG_UNIVERSAL;
+    packet.SenderGUID = senderGuid;
+    packet.TargetGUID = player->GetGUID();
+    packet.SenderName = "GM";
+    packet.ChatText = message;
+    packet.ChatTag = CHAT_TAG_NONE;
 
-    player->GetSession()->SendPacket(&data);
+    player->GetSession()->SendPacket(packet.Write());
 
     std::string nameLink = handler->GetNameLink(player);
     handler->PSendSysMessage("GM Whisper sent to %s: %s", nameLink.c_str(), msgStr);

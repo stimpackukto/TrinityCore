@@ -16,6 +16,7 @@
  */
 
 #include "ScriptMgr.h"
+#include "ChatPackets.h"
 #include "Chat.h"
 #include "DatabaseEnv.h"
 #include "Item.h"
@@ -544,7 +545,7 @@ public:
 
             if (itr->first != player->GetMapId()
                 && (!mapId || mapId == itr->first)
-                && (!difficultyArg || difficultyArg.value() == save->GetDifficulty()))
+                && (!difficultyArg || difficultyArg.value() == save->GetDifficultyID()))
             {
                 std::string timeleft =
                     secsToTimeString(save->GetResetTime() - GameTime::GetGameTime(), TimeFormat::ShortText);
@@ -554,7 +555,7 @@ public:
                     itr->first,
                     save->GetInstanceId(),
                     itr->second.perm ? "yes" : "no",
-                    save->GetDifficulty(),
+                    save->GetDifficultyID(),
                     save->CanReset() ? "yes" : "no",
                     timeleft.c_str());
 
@@ -737,19 +738,15 @@ static bool HandleSendGuildSayCommand(ChatHandler* handler, char const* args)
 
     ObjectGuid senderGuid = ObjectGuid::Create<HighGuid::Player>(senderGuidLow);
 
-    WorldPacket data;
-    ChatHandler::BuildChatPacket(
-        data,
-        CHAT_MSG_GUILD,
-        LANG_UNIVERSAL,
-        senderGuid,
-        ObjectGuid::Empty,
-        message,
-        CHAT_TAG_NONE,
-        senderName
-    );
-
-    guild->BroadcastPacket(&data);
+    WorldPackets::Chat::Chat packet;
+    packet.SlashCmd = CHAT_MSG_GUILD;
+    packet._Language = LANG_UNIVERSAL;
+    packet.SenderGUID = senderGuid;
+    packet.TargetGUID = ObjectGuid::Empty;
+    packet.SenderName = senderName;
+    packet.ChatText = message;
+    packet.ChatTag = CHAT_TAG_NONE;
+    guild->BroadcastPacket(packet.Write());
 
     return true;
 }

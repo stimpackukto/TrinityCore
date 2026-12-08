@@ -309,7 +309,7 @@ namespace
 
         // 1순위: Flags2 진영 플래그
         {
-            FactionLock lock = FactionFromFlags2(tgt->Flags2);
+            FactionLock lock = FactionFromFlags2(tgt->Flags[1]);
             if (lock != FactionLock::BOTH)
                 return lock == PlayerFaction(player);
         }

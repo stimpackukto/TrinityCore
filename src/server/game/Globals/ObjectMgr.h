@@ -37,6 +37,7 @@
 #include "UniqueTrackablePtr.h"
 #include <iterator>
 #include <map>
+#include <span>
 #include <unordered_map>
 
 class Item;
@@ -469,25 +470,19 @@ struct AccessRequirement
     std::string questFailedText;
 };
 
-struct BroadcastText
+struct BroadcastTextEntry
 {
-    BroadcastText() : Id(0), LanguageID(0), EmoteId1(0), EmoteId2(0), EmoteId3(0),
-                      EmoteDelay1(0), EmoteDelay2(0), EmoteDelay3(0), SoundEntriesID(0), EmotesID(0), Flags(0)
+    explicit BroadcastTextEntry(uint32 id) : Id(id), LanguageID(0), Text(DEFAULT_LOCALE + 1), Text1(DEFAULT_LOCALE + 1), EmoteID(),
+        EmoteDelay(), SoundEntriesID(0), EmotesID(0), Flags(0)
     {
-        Text.resize(DEFAULT_LOCALE + 1);
-        Text1.resize(DEFAULT_LOCALE + 1);
     }
 
     uint32 Id;
     uint32 LanguageID;
     std::vector<std::string> Text;
     std::vector<std::string> Text1;
-    uint32 EmoteId1;
-    uint32 EmoteId2;
-    uint32 EmoteId3;
-    uint32 EmoteDelay1;
-    uint32 EmoteDelay2;
-    uint32 EmoteDelay3;
+    std::array<uint32, 3> EmoteID;
+    std::array<uint32, 3> EmoteDelay;
     uint32 SoundEntriesID;
     uint32 EmotesID;
     uint32 Flags;
@@ -510,7 +505,7 @@ struct BroadcastText
     }
 };
 
-typedef std::unordered_map<uint32, BroadcastText> BroadcastTextContainer;
+typedef std::unordered_map<uint32, BroadcastTextEntry> BroadcastTextContainer;
 
 typedef std::set<ObjectGuid::LowType> CellGuidSet;
 struct CellObjectGuids
@@ -654,7 +649,7 @@ struct PlayerClassInfo
 
 struct PlayerLevelInfo
 {
-    uint8 stats[MAX_STATS] = { };
+    uint16 stats[MAX_STATS] = { };
 };
 
 typedef std::vector<uint32> PlayerCreateInfoSpells;
@@ -908,8 +903,8 @@ struct DungeonEncounter
     uint32 lastEncounterDungeon;
 };
 
-typedef std::vector<std::unique_ptr<DungeonEncounter const>> DungeonEncounterList;
-typedef std::unordered_map<uint32, DungeonEncounterList> DungeonEncounterContainer;
+typedef std::vector<DungeonEncounter> DungeonEncounterList;
+typedef std::unordered_map<std::pair<uint32, Difficulty>, DungeonEncounterList> DungeonEncounterContainer;
 
 typedef std::map<std::pair<SummonSlot /*TotemSlot*/, Races /*RaceId*/>, uint32 /*DisplayId*/> PlayerTotemModelMap;
 
@@ -950,7 +945,7 @@ class TC_GAME_API ObjectMgr
 
         typedef std::map<uint32, uint32> AreaTriggerScriptContainer;
 
-        typedef std::unordered_map<uint32, std::unique_ptr<AccessRequirement>> AccessRequirementContainer;
+        typedef std::unordered_map<std::pair<uint32, Difficulty>, AccessRequirement> AccessRequirementContainer;
 
         typedef std::unordered_map<uint32, RepRewardRate > RepRewardRateContainer;
         typedef std::unordered_map<uint32, ReputationOnKillEntry> RepOnKillContainer;
@@ -1112,7 +1107,7 @@ class TC_GAME_API ObjectMgr
         VehicleTemplate const* GetVehicleTemplate(Vehicle* veh) const;
         VehicleAccessoryList const* GetVehicleAccessoryList(Vehicle* veh) const;
 
-        DungeonEncounterList const* GetDungeonEncounterList(uint32 mapId, Difficulty difficulty) const;
+        std::span<DungeonEncounter const> GetDungeonEncounterList(uint32 mapId, Difficulty difficulty) const;
 
         void LoadQuests();
         void LoadQuestStartersAndEnders();
@@ -1302,7 +1297,7 @@ class TC_GAME_API ObjectMgr
             return nullptr;
         }
 
-        BroadcastText const* GetBroadcastText(uint32 id) const
+        BroadcastTextEntry const* GetBroadcastText(uint32 id) const
         {
             BroadcastTextContainer::const_iterator itr = _broadcastTextStore.find(id);
             if (itr != _broadcastTextStore.end())
@@ -1522,7 +1517,7 @@ class TC_GAME_API ObjectMgr
         GraveyardContainer GraveyardStore;
 
         static void AddLocaleString(std::string&& value, LocaleConstant localeConstant, std::vector<std::string>& data);
-        static std::string_view GetLocaleString(std::vector<std::string> const& data, size_t locale)
+        static std::string_view GetLocaleString(std::vector<std::string> const& data, LocaleConstant locale)
         {
             if (locale < data.size())
                 return data[locale];
@@ -1531,8 +1526,14 @@ class TC_GAME_API ObjectMgr
         }
         static void GetLocaleString(std::vector<std::string> const& data, LocaleConstant localeConstant, std::string& value)
         {
-            if (std::string_view str = GetLocaleString(data, static_cast<size_t>(localeConstant)); !str.empty())
+            if (std::string_view str = GetLocaleString(data, localeConstant); !str.empty())
                 value.assign(str);
+        }
+
+        static void GetLocaleString(std::vector<std::string> const& data, LocaleConstant localeConstant, std::string_view& value)
+        {
+            if (std::string_view str = GetLocaleString(data, localeConstant); !str.empty())
+                value = str;
         }
 
         CharacterConversionMap FactionChangeAchievements;

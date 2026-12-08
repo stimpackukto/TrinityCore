@@ -19,8 +19,8 @@ namespace
         if (!itemTemplate)
             return 0.0;
 
-        if (itemTemplate->InventoryType == INVTYPE_BODY ||
-            itemTemplate->InventoryType == INVTYPE_TABARD)
+        if (itemTemplate->GetInventoryType() == INVTYPE_BODY ||
+            itemTemplate->GetInventoryType() == INVTYPE_TABARD)
             return 0.0;
 
         return itemTemplate->GetItemLevelIncludingQuality() *
@@ -47,7 +47,7 @@ uint32 PvPBalance::GearScore::Calculate(Player const& player)
         // A single two-handed weapon occupies both weapon slots. Do not
         // double-count it when an off-hand item is equipped (Titan's Grip).
         if (slot == EQUIPMENT_SLOT_MAINHAND && item &&
-            item->GetTemplate() && item->GetTemplate()->InventoryType == INVTYPE_2HWEAPON &&
+            item->GetTemplate() && item->GetTemplate()->GetInventoryType() == INVTYPE_2HWEAPON &&
             !player.GetItemByPos(INVENTORY_SLOT_BAG_0, EQUIPMENT_SLOT_OFFHAND))
             power *= 2.0;
 

@@ -8827,7 +8827,7 @@ namespace
             }
         }
 
-        group->SetDungeonDifficulty(
+        group->SetDungeonDifficultyID(
             DUNGEON_DIFFICULTY_NORMAL
         );
 
@@ -9032,7 +9032,7 @@ namespace
             return false;
         }
 
-        player->SetDungeonDifficulty(
+        player->SetDungeonDifficultyID(
             DUNGEON_DIFFICULTY_NORMAL
         );
 
@@ -9504,7 +9504,7 @@ namespace
             group->ConvertToRaid();
         }
 
-        group->SetDungeonDifficulty(
+        group->SetDungeonDifficultyID(
             DUNGEON_DIFFICULTY_NORMAL
         );
 

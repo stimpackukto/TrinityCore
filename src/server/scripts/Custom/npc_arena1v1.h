@@ -81,7 +81,7 @@ static bool Arena1v1CheckTalents(Player* player)
             if (rankSpellId == 0)
                 continue;
 
-            if (player->HasTalent(rankSpellId, player->GetActiveSpec()))
+            if (player->HasTalent(rankSpellId, player->GetActiveTalentGroup()))
             {
                 for (int8 i = 0; FORBIDDEN_TALENTS_IN_1V1_ARENA[i] != 0; ++i)
                 {

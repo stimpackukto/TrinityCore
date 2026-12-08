@@ -141,10 +141,11 @@ Map::EnterState MapManager::PlayerCannotEnter(uint32 mapid, Player* player, bool
     if (!instance)
         return Map::CANNOT_ENTER_UNINSTANCED_DUNGEON;
 
+    Group* group = player->GetGroup();
     Difficulty targetDifficulty, requestedDifficulty;
-    targetDifficulty = requestedDifficulty = player->GetDifficulty(entry->IsRaid());
+    targetDifficulty = requestedDifficulty = group ? group->GetDifficultyID(entry) : player->GetDifficultyID(entry);
     // Get the highest available difficulty if current setting is higher than the instance allows
-    MapDifficulty const* mapDiff = GetDownscaledMapDifficultyData(entry->ID, targetDifficulty);
+    MapDifficultyEntry const* mapDiff = GetDownscaledMapDifficultyData(entry->ID, targetDifficulty);
     if (!mapDiff)
         return Map::CANNOT_ENTER_DIFFICULTY_UNAVAILABLE;
 
@@ -154,14 +155,12 @@ Map::EnterState MapManager::PlayerCannotEnter(uint32 mapid, Player* player, bool
 
     char const* mapName = entry->MapName[player->GetSession()->GetSessionDbcLocale()];
 
-    Group* group = player->GetGroup();
-
     // Treasure Hunt is a solo FFA event in a dedicated Ruby Sanctum instance.
     // Only its temporarily bound participants can skip the raid-group check.
     InstancePlayerBind* treasureBind =
         mapid == 724 && !group &&
         player->GetPhaseMask() == 0x40000000 &&
-        player->GetRaidDifficulty() == RAID_DIFFICULTY_10MAN_NORMAL
+        player->GetRaidDifficultyID() == RAID_DIFFICULTY_10MAN_NORMAL
         ? player->GetBoundInstance(mapid, RAID_DIFFICULTY_10MAN_NORMAL, true)
         : nullptr;
     bool const treasureHuntSoloEntry = treasureBind && treasureBind->save;
@@ -217,7 +216,7 @@ Map::EnterState MapManager::PlayerCannotEnter(uint32 mapid, Player* player, bool
         (!player->GetGroup() || (player->GetGroup() && !player->GetGroup()->isLFGGroup())))
     {
         uint32 instanceIdToCheck = 0;
-        if (InstanceSave* save = player->GetInstanceSave(mapid, entry->IsRaid()))
+        if (InstanceSave* save = player->GetInstanceSave(mapid))
             instanceIdToCheck = save->GetInstanceId();
 
         // instanceId can never be 0 - will not be found

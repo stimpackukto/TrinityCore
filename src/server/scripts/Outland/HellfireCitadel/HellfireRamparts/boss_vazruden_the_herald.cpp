@@ -16,588 +16,652 @@
  */
 
 /*
- * Custom Update - 2026-07-01
- *
- * Vazruden encounter combat reacquire and middle movement fix
- *
- * GetVictim()이 잠깐 끊겼다는 이유만으로 유저가 없는 것으로 판단하지 않도록 수정.
- * 근처 유저가 있으면 다시 AttackStart를 시도하고,
- * 실제로 근처 유저가 없을 때만 소환몹 정리 및 리셋 처리.
- * 사자 바즈루덴이 중앙 이동 중 1초마다 MovePoint를 재호출하면서
- * 이동이 초기화되는 문제를 MovementInform 도착 처리 방식으로 수정.
+ * Purpose of SPELL_LOGIC_TIMER is unknown
+ * Combat timers requires to be revisited, especially Fireball (victim and random)
+ * Not sure if Cone of Fire Script Effect uses same spell in heroic difficulty
+ * Liquid fire should be disturbed by Activate Object action, however currently object can't disturb itself.
+   But even if we force any creature to disturb object, triggered spell will hit player not always and always as miss.
+   Currently we force creature to cast spell, that is a hack
+ * Vazruden doesn't cast Revenge spell. Maybe required AURA_STATE_DEFENSE is not applied?
+ * SPELL_BELLOWING_ROAR_H gets interrupted instantly, probably because of No Move Flags Update extra flag
  */
 
-/* ScriptData
-Name: Boss_Vazruden_the_Herald
-%Complete: 90
-Comment:
-Category: Hellfire Citadel, Hellfire Ramparts
-EndScriptData */
-
 #include "ScriptMgr.h"
+#include "Containers.h"
+#include "GameObject.h"
+#include "GameObjectAI.h"
+#include "InstanceScript.h"
 #include "hellfire_ramparts.h"
+#include "Map.h"
 #include "MotionMaster.h"
-#include "ObjectAccessor.h"
 #include "Player.h"
 #include "ScriptedCreature.h"
 #include "SpellInfo.h"
+#include "SpellScript.h"
 #include "TemporarySummon.h"
 
-enum Says
+enum VazrudenTexts
 {
+    // Vazruden the Herald
     SAY_INTRO                     = 0,
 
-    SAY_WIPE                      = 0,
+    // Vazruden
+    SAY_TAUNT                     = 0,
     SAY_AGGRO                     = 1,
-    SAY_KILL                      = 2,
-    SAY_DIE                       = 3,
+    SAY_SLAY                      = 2,
+    SAY_DEATH                     = 3,
 
-    EMOTE                         = 0
+    // Nazan
+    EMOTE_DESCEND                 = 0
 };
 
-enum Spells
+enum VazrudenSpells
 {
-    SPELL_FIREBALL                = 34653,
+    // Vazruden the Herald / Nazan - Intro
+    SPELL_SUMMON_VAZRUDEN         = 30717,
+
+    // Vazruden the Herald / Nazan - Flying Phase
+    SPELL_FLY_NORTH               = 30696,
+    SPELL_FLY_WEST                = 30698,
+    SPELL_FLY_EAST                = 30699,
+    SPELL_LOGIC_TIMER             = 30694,
+    SPELL_FACE_HIGHEST_THREAT     = 30700,
+    SPELL_DRAGON_HOVER            = 18430,
+
+    // Vazruden the Herald / Nazan - Flying Phase - Combat
+    SPELL_FIREBALL_VICTIM         = 30691,
+    SPELL_FIREBALL_VICTIM_H       = 32491,
+    SPELL_FIREBALL_RANDOM         = 33793,
+    SPELL_FIREBALL_RANDOM_H       = 33794,
+
+    // Vazruden the Herald / Nazan - Descending
+    SPELL_HATE_TO_ZERO            = 20538,
+
+    // Vazruden the Herald / Nazan - Ground Phase - Combat
+    SPELL_FIREBALL_GROUND         = 34653,
+    SPELL_FIREBALL_GROUND_H       = 36920,
     SPELL_CONE_OF_FIRE            = 30926,
-    SPELL_SUMMON_LIQUID_FIRE      = 23971,
-    SPELL_SUMMON_LIQUID_FIRE_H    = 30928,
-    SPELL_BELLOWING_ROAR          = 39427,
+    SPELL_CONE_OF_FIRE_H          = 36921,
+    SPELL_BELLOWING_ROAR_H        = 39427,
+
+    // Vazruden
+    SPELL_DEFENSIVE_STATE         = 5301,
     SPELL_REVENGE                 = 19130,
     SPELL_REVENGE_H               = 40392,
-    SPELL_KIDNEY_SHOT             = 30621,
-    SPELL_FIRE_NOVA_VISUAL        = 19823
+    SPELL_CALL_NAZAN              = 30693,
+
+    // Scripts
+    SPELL_SUMMON_LIQUID_FIRE      = 31706,
+    SPELL_SUMMON_LIQUID_FIRE_H    = 30928,
+    SPELL_SUMMON_LIQUID_FIRE_CONE = 23971
 };
 
-enum MovementPoints
+enum VazrudenEvents
 {
-    POINT_VAZRUDEN_MIDDLE         = 1
+    // Vazruden the Herald / Nazan - Special: Intro
+    EVENT_INTRO_1                 = 1,
+    EVENT_INTRO_2,
+
+    // Vazruden the Herald / Nazan - Special: Descend
+    EVENT_DESCEND_1,
+    EVENT_DESCEND_2,
+    EVENT_DESCEND_3,
+    EVENT_DESCEND_4,
+
+    // Vazruden the Herald / Nazan - Fly
+    EVENT_FLY_TO_LOC,
+
+    // Vazruden the Herald / Nazan - Flying Phase - Combat
+    EVENT_FIREBALL_VICTIM,
+    EVENT_FIREBALL_RANDOM,
+
+    // Vazruden the Herald / Nazan - Ground Phase - Combat
+    EVENT_FIREBALL_GROUND,
+    EVENT_CONE_OF_FIRE,
+    EVENT_BELLOWING_ROAR,
+
+    // Vazruden
+    EVENT_SAY_AGGRO,
+    EVENT_REVENGE,
+    EVENT_CALL_NAZAN
 };
 
-const float VazrudenMiddle[3] = { -1406.5f, 1746.5f, 81.2f };
-
-const float VazrudenRing[2][3] =
+enum VazrudenPoints
 {
-    { -1430.0f, 1705.0f, 112.0f },
-    { -1377.0f, 1760.0f, 112.0f }
+    POINT_CENTER                  = 0,
+    POINT_FLY_NORTH               = 1,
+    POINT_FLY_WEST                = 2,
+    POINT_FLY_EAST                = 3,
+    POINT_DESCEND                 = 4,
+    POINT_FALL                    = 5
 };
 
-const float VAZRUDEN_COMBAT_PLAYER_CHECK_RANGE = 160.0f;
+enum VazrudenMisc
+{
+    ACTION_START_DESCENDING       = 0,
+    ACTION_OTHER_IS_DEAD          = 1
+};
 
+// STIMPACK: recover a temporarily lost combat target, without interrupting
+// passive intro, flight or descent movement, or starting an idle encounter.
 static Player* SelectVazrudenEncounterPlayer(Creature* source)
 {
-    if (!source)
+    if (!source->IsEngaged() || source->GetReactState() != REACT_AGGRESSIVE || source->GetVictim())
         return nullptr;
 
-    return source->SelectNearestPlayer(VAZRUDEN_COMBAT_PLAYER_CHECK_RANGE);
+    Player* player = source->SelectNearestPlayer(160.0f);
+    if (player && player->IsAlive() && !player->IsGameMaster() && source->IsValidAttackTarget(player))
+        return player;
+
+    return nullptr;
 }
 
-struct boss_nazan : public BossAI
+static Position const CenterPos   = { -1410.5204f, 1740.5852f, 89.05998f, 0.0f };
+static Position const FlyWestPos  = { -1423.4910f, 1710.4010f, 103.7056f, 0.0f };
+static Position const FlyEastPos  = { -1375.3560f, 1744.6040f, 99.14612f, 0.0f };
+static Position const FlyNorthPos = { -1444.9900f, 1752.9600f, 98.20342f, 0.0f };
+static Position const DescendPos  = { -1429.1720f, 1749.1290f, 84.34760f, 0.0f };
+
+// 17307 - Vazruden the Herald
+struct boss_vazruden_the_herald : public BossAI
 {
-    boss_nazan(Creature* creature) : BossAI(creature, DATA_NAZAN)
-    {
-        Initialize();
-        flight = true;
-        BellowingRoar_Timer = 0;
-        ConeOfFire_Timer = 0;
-    }
-
-    void Initialize()
-    {
-        Fireball_Timer = 4000;
-        Fly_Timer = 45000;
-        Turn_Timer = 0;
-    }
-
-    void Reset() override
-    {
-        Initialize();
-        _Reset();
-    }
-
-    void JustEngagedWith(Unit* /*who*/) override { }
-
-    void IsSummonedBy(WorldObject* summoner) override
-    {
-        if (summoner->GetEntry() == NPC_VAZRUDEN_HERALD)
-            VazrudenGUID = summoner->GetGUID();
-    }
-
-    void JustSummoned(Creature* summoned) override
-    {
-        if (summoned && summoned->GetEntry() == NPC_LIQUID_FIRE)
-        {
-            summoned->SetLevel(me->GetLevel());
-            summoned->SetFaction(me->GetFaction());
-            summoned->CastSpell(summoned, DUNGEON_MODE(SPELL_SUMMON_LIQUID_FIRE, SPELL_SUMMON_LIQUID_FIRE_H), true);
-            summoned->CastSpell(summoned, SPELL_FIRE_NOVA_VISUAL, true);
-        }
-    }
-
-    void SpellHitTarget(WorldObject* target, SpellInfo const* spellInfo) override
-    {
-        if (spellInfo->Id == uint32(SPELL_FIREBALL))
-            me->SummonCreature(NPC_LIQUID_FIRE, target->GetPositionX(), target->GetPositionY(), target->GetPositionZ(), target->GetOrientation(), TEMPSUMMON_TIMED_DESPAWN, 30s);
-    }
-
-    void UpdateAI(uint32 diff) override
-    {
-        if (!UpdateVictim())
-        {
-            if (Player* player = SelectVazrudenEncounterPlayer(me))
-                AttackStart(player);
-
-            if (!UpdateVictim())
-                return;
-        }
-
-        if (Fireball_Timer <= diff)
-        {
-            if (Unit* victim = SelectTarget(SelectTargetMethod::Random, 0))
-                DoCast(victim, SPELL_FIREBALL, true);
-            Fireball_Timer = urand(4000, 7000);
-        }
-        else
-            Fireball_Timer -= diff;
-
-        if (flight)
-        {
-            Creature* Vazruden = ObjectAccessor::GetCreature(*me, VazrudenGUID);
-            if (Fly_Timer < diff || !(Vazruden && Vazruden->IsAlive() && Vazruden->HealthAbovePct(20)))
-            {
-                flight = false;
-                BellowingRoar_Timer = 6000;
-                ConeOfFire_Timer = 12000;
-                me->SetDisableGravity(false);
-                me->SetWalk(true);
-                me->GetMotionMaster()->Clear();
-
-                Unit* victim = SelectTarget(SelectTargetMethod::MinDistance, 0);
-                if (!victim)
-                    victim = SelectVazrudenEncounterPlayer(me);
-
-                if (victim)
-                {
-                    AttackStart(victim);
-                    DoStartMovement(victim);
-                }
-
-                Talk(EMOTE);
-                return;
-            }
-            else
-                Fly_Timer -= diff;
-
-            if (Turn_Timer <= diff)
-            {
-                uint32 waypoint = (Fly_Timer / 10000) % 2;
-                if (!me->IsWithinDist3d(VazrudenRing[waypoint][0], VazrudenRing[waypoint][1], VazrudenRing[waypoint][2], 5))
-                    me->GetMotionMaster()->MovePoint(0, VazrudenRing[waypoint][0], VazrudenRing[waypoint][1], VazrudenRing[waypoint][2]);
-                Turn_Timer = 10000;
-            }
-            else
-                Turn_Timer -= diff;
-        }
-        else
-        {
-            if (ConeOfFire_Timer <= diff)
-            {
-                DoCast(me, SPELL_CONE_OF_FIRE);
-                ConeOfFire_Timer = 12000;
-                Fireball_Timer = 4000;
-            }
-            else
-                ConeOfFire_Timer -= diff;
-
-            if (IsHeroic())
-            {
-                if (BellowingRoar_Timer <= diff)
-                {
-                    DoCast(me, SPELL_BELLOWING_ROAR);
-                    BellowingRoar_Timer = 45000;
-                }
-                else
-                    BellowingRoar_Timer -= diff;
-            }
-
-            DoMeleeAttackIfReady();
-        }
-    }
-
-private:
-    uint32 Fireball_Timer;
-    uint32 ConeOfFire_Timer;
-    uint32 BellowingRoar_Timer;
-    uint32 Fly_Timer;
-    uint32 Turn_Timer;
-    bool flight;
-    ObjectGuid VazrudenGUID;
-};
-
-struct boss_vazruden : public BossAI
-{
-    boss_vazruden(Creature* creature) : BossAI(creature, DATA_VAZRUDEN)
+    boss_vazruden_the_herald(Creature* creature) : BossAI(creature, DATA_VAZRUDEN_THE_HERALD)
     {
         Initialize();
     }
 
     void Initialize()
     {
-        Revenge_Timer = 4000;
-        UnsummonCheck = 2000;
-        WipeSaid = false;
+        _lastFlyToSpell = SPELL_FLY_WEST;
+        _isEncounterStarted = false;
+        _isPerformingIntro = true;
+        _startedDescending = false;
+        _isOtherDead = false;
+        _isUnkillable = true;
     }
 
-    void Reset() override
+    void JustAppeared() override
     {
-        Initialize();
-        _Reset();
+        me->SetDisableGravity(true);
     }
 
     void JustEngagedWith(Unit* who) override
     {
-        Talk(SAY_AGGRO);
         BossAI::JustEngagedWith(who);
+
+        DoAction(ACTION_START_ENCOUNTER);
+
+        events.ScheduleEvent(EVENT_FIREBALL_VICTIM, 0s);
+        events.ScheduleEvent(EVENT_FIREBALL_RANDOM, 10s, 15s);
+        events.ScheduleEvent(EVENT_FLY_TO_LOC, 20s, 30s);
     }
 
-    void KilledUnit(Unit* who) override
+    void DoAction(int32 action) override
     {
-        if (who && who->GetEntry() != NPC_VAZRUDEN)
-            Talk(SAY_KILL);
-    }
-
-    void JustDied(Unit* killer) override
-    {
-        if (killer && killer != me)
-            Talk(SAY_DIE);
-        _JustDied();
-    }
-
-    void UpdateAI(uint32 diff) override
-    {
-        if (!UpdateVictim())
+        switch (action)
         {
-            if (Player* player = SelectVazrudenEncounterPlayer(me))
-            {
-                UnsummonCheck = 2000;
-                AttackStart(player);
-            }
-
-            if (!UpdateVictim())
-            {
-                if (UnsummonCheck < diff && me->IsAlive())
+            case ACTION_START_ENCOUNTER:
+                if (!_isEncounterStarted)
                 {
-                    if (!WipeSaid)
-                    {
-                        Talk(SAY_WIPE);
-                        WipeSaid = true;
-                    }
-
-                    me->DisappearAndDie();
+                    _isEncounterStarted = true;
+                    _specialEvents.ScheduleEvent(EVENT_INTRO_1, 0s);
                 }
-                else
-                    UnsummonCheck -= diff;
-
-                return;
-            }
+                break;
+            case ACTION_START_DESCENDING:
+                if (!_startedDescending)
+                {
+                    _startedDescending = true;
+                    _specialEvents.ScheduleEvent(EVENT_DESCEND_1, 0s);
+                }
+                break;
+            case ACTION_OTHER_IS_DEAD:
+                _isOtherDead = true;
+                break;
+            default:
+                break;
         }
+    }
 
-        if (Revenge_Timer <= diff)
+    // Do not despawn Vazruden
+    void JustSummoned(Creature* /*summon*/) override { }
+
+    void DamageTaken(Unit* /*attacker*/, uint32& damage, DamageEffectType /*damageType*/, SpellInfo const* /*spellInfo = nullptr*/) override
+    {
+        if (damage >= me->GetHealth() && _isUnkillable)
+            damage = me->GetHealth() - 1;
+
+        if (!_isPerformingIntro && !_startedDescending && me->HealthBelowPctDamaged(30, damage))
         {
-            if (Unit* victim = me->GetVictim())
-                DoCast(victim, DUNGEON_MODE(SPELL_REVENGE, SPELL_REVENGE_H));
-            Revenge_Timer = 5000;
+            _startedDescending = true;
+            _specialEvents.ScheduleEvent(EVENT_DESCEND_1, 0s);
         }
-        else
-            Revenge_Timer -= diff;
-
-        DoMeleeAttackIfReady();
-    }
-
-private:
-    uint32 Revenge_Timer;
-    bool WipeSaid;
-    uint32 UnsummonCheck;
-};
-
-struct boss_vazruden_the_herald : public ScriptedAI
-{
-    boss_vazruden_the_herald(Creature* creature) : ScriptedAI(creature)
-    {
-        Initialize();
-        summoned = false;
-        sentryDown = false;
-        movingToMiddle = false;
-    }
-
-    void Initialize()
-    {
-        phase = 0;
-        waypoint = 0;
-        check = 0;
-        movingToMiddle = false;
-    }
-
-    void Reset() override
-    {
-        Initialize();
-        UnsummonAdds();
-    }
-
-    void UnsummonAdds()
-    {
-        if (summoned)
-        {
-            Creature* Nazan = ObjectAccessor::GetCreature(*me, NazanGUID);
-            if (!Nazan)
-                Nazan = me->FindNearestCreature(NPC_NAZAN, 5000);
-            if (Nazan)
-            {
-                Nazan->DisappearAndDie();
-                NazanGUID.Clear();
-            }
-
-            Creature* Vazruden = ObjectAccessor::GetCreature(*me, VazrudenGUID);
-            if (!Vazruden)
-                Vazruden = me->FindNearestCreature(NPC_VAZRUDEN, 5000);
-            if (Vazruden)
-            {
-                Vazruden->DisappearAndDie();
-                VazrudenGUID.Clear();
-            }
-
-            summoned = false;
-            me->ClearUnitState(UNIT_STATE_ROOT);
-            me->SetVisible(true);
-        }
-    }
-
-    void SummonAdds()
-    {
-        if (!summoned)
-        {
-            Player* player = SelectVazrudenEncounterPlayer(me);
-
-            if (Creature* Vazruden = me->SummonCreature(NPC_VAZRUDEN, VazrudenMiddle[0], VazrudenMiddle[1], VazrudenMiddle[2], 0, TEMPSUMMON_CORPSE_TIMED_DESPAWN, 100min))
-            {
-                VazrudenGUID = Vazruden->GetGUID();
-
-                if (player)
-                    Vazruden->AI()->AttackStart(player);
-            }
-
-            if (Creature* Nazan = me->SummonCreature(NPC_NAZAN, VazrudenMiddle[0], VazrudenMiddle[1], VazrudenMiddle[2], 0, TEMPSUMMON_CORPSE_TIMED_DESPAWN, 100min))
-            {
-                NazanGUID = Nazan->GetGUID();
-
-                if (player)
-                    Nazan->AI()->AttackStart(player);
-            }
-
-            summoned = true;
-            movingToMiddle = false;
-            me->SetVisible(false);
-            me->AddUnitState(UNIT_STATE_ROOT);
-        }
-    }
-
-    void JustEngagedWith(Unit* /*who*/) override
-    {
-        if (phase == 0)
-        {
-            phase = 1;
-            check = 0;
-            movingToMiddle = false;
-            Talk(SAY_INTRO);
-        }
-    }
-
-    void JustSummoned(Creature* summon) override
-    {
-        if (!summon)
-            return;
-
-        Unit* victim = me->GetVictim();
-
-        if (summon->GetEntry() == NPC_NAZAN)
-        {
-            summon->SetDisableGravity(true);
-            summon->SetSpeedRate(MOVE_FLIGHT, 2.5f);
-        }
-
-        if (victim)
-            summon->AI()->AttackStart(victim);
-        else if (Player* player = SelectVazrudenEncounterPlayer(me))
-            summon->AI()->AttackStart(player);
-    }
-
-    void SentryDownBy(Unit* killer)
-    {
-        if (sentryDown)
-        {
-            AttackStartNoMove(killer);
-            sentryDown = false;
-        }
-        else
-            sentryDown = true;
     }
 
     void MovementInform(uint32 type, uint32 id) override
     {
-        if (type != POINT_MOTION_TYPE || id != POINT_VAZRUDEN_MIDDLE)
+        if (type != POINT_MOTION_TYPE && type != EFFECT_MOTION_TYPE)
             return;
 
-        movingToMiddle = false;
-
-        if (phase != 1)
-            return;
-
-        SummonAdds();
-        phase = 2;
-        check = 2000;
-    }
-
-    void UpdateAI(uint32 diff) override
-    {
-        switch (phase)
+        switch (id)
         {
-            case 0:
-                return;
-            case 1:
-                if (check <= diff)
-                {
-                    if (me->IsWithinDist3d(VazrudenMiddle[0], VazrudenMiddle[1], VazrudenMiddle[2], 5))
-                    {
-                        SummonAdds();
-                        phase = 2;
-                        check = 2000;
-                        return;
-                    }
-
-                    if (!movingToMiddle)
-                    {
-                        me->GetMotionMaster()->Clear();
-                        me->GetMotionMaster()->MovePoint(POINT_VAZRUDEN_MIDDLE, VazrudenMiddle[0], VazrudenMiddle[1], VazrudenMiddle[2]);
-                        movingToMiddle = true;
-                    }
-
-                    check = 500;
-                }
-                else
-                    check -= diff;
+            case POINT_CENTER:
+                _specialEvents.ScheduleEvent(EVENT_INTRO_2, 1s);
+                break;
+            case POINT_FLY_NORTH:
+            case POINT_FLY_WEST:
+            case POINT_FLY_EAST:
+                DoCastSelf(SPELL_FACE_HIGHEST_THREAT);
+                DoCastSelf(SPELL_DRAGON_HOVER);
+                me->SetReactState(REACT_AGGRESSIVE);
+                break;
+            case POINT_DESCEND:
+                _specialEvents.ScheduleEvent(EVENT_DESCEND_2, 0s);
+                break;
+            case POINT_FALL:
+                _specialEvents.ScheduleEvent(EVENT_DESCEND_3, 0s);
                 break;
             default:
-                if (check <= diff)
-                {
-                    Creature* Nazan = ObjectAccessor::GetCreature(*me, NazanGUID);
-                    Creature* Vazruden = ObjectAccessor::GetCreature(*me, VazrudenGUID);
-
-                    bool nazanAlive = Nazan && Nazan->IsAlive();
-                    bool vazrudenAlive = Vazruden && Vazruden->IsAlive();
-
-                    if (nazanAlive || vazrudenAlive)
-                    {
-                        Player* player = SelectVazrudenEncounterPlayer(me);
-
-                        if (!player && Nazan)
-                            player = SelectVazrudenEncounterPlayer(Nazan);
-
-                        if (!player && Vazruden)
-                            player = SelectVazrudenEncounterPlayer(Vazruden);
-
-                        if (player)
-                        {
-                            if (nazanAlive && !Nazan->GetVictim())
-                                Nazan->AI()->AttackStart(player);
-
-                            if (vazrudenAlive && !Vazruden->GetVictim())
-                                Vazruden->AI()->AttackStart(player);
-
-                            check = 2000;
-                            return;
-                        }
-
-                        UnsummonAdds();
-                        EnterEvadeMode();
-                        return;
-                    }
-
-                    if (!nazanAlive && !vazrudenAlive)
-                    {
-                        me->DisappearAndDie();
-                    }
-
-                    check = 2000;
-                }
-                else
-                    check -= diff;
                 break;
         }
     }
 
-private:
-    uint32 phase;
-    uint32 waypoint;
-    uint32 check;
-    bool sentryDown;
-    ObjectGuid NazanGUID;
-    ObjectGuid VazrudenGUID;
-    bool movingToMiddle;
-    bool summoned;
-};
-
-struct npc_hellfire_sentry : public ScriptedAI
-{
-    npc_hellfire_sentry(Creature* creature) : ScriptedAI(creature)
+    void SpellHit(WorldObject* /*caster*/, SpellInfo const* spellInfo) override
     {
-        Initialize();
+        switch (spellInfo->Id)
+        {
+            case SPELL_FLY_NORTH:
+                me->GetMotionMaster()->MovePoint(POINT_FLY_NORTH, FlyNorthPos);
+                break;
+            case SPELL_FLY_WEST:
+                me->GetMotionMaster()->MovePoint(POINT_FLY_WEST, FlyWestPos);
+                break;
+            case SPELL_FLY_EAST:
+                me->GetMotionMaster()->MovePoint(POINT_FLY_EAST, FlyEastPos);
+                break;
+            case SPELL_FACE_HIGHEST_THREAT:
+                if (Unit* target = SelectTarget(SelectTargetMethod::MaxThreat))
+                    me->SetFacingTo(me->GetAbsoluteAngle(target));
+                break;
+            default:
+                break;
+        }
     }
 
-    void Initialize()
+    void EnterEvadeMode(EvadeReason /*why*/) override
     {
-        KidneyShot_Timer = urand(3000, 7000);
+        me->DespawnOrUnsummon();
+
+        instance->SetBossState(DATA_VAZRUDEN_THE_HERALD, FAIL);
     }
 
-    void Reset() override
+    void JustDied(Unit* /*killer*/) override
     {
-        Initialize();
+        if (_isOtherDead)
+            _JustDied();
+
+        if (Creature* vazruden = instance->GetCreature(DATA_VAZRUDEN))
+            vazruden->AI()->DoAction(ACTION_OTHER_IS_DEAD);
     }
 
-    void JustEngagedWith(Unit* /*who*/) override { }
-
-    void JustDied(Unit* killer) override
+    void UpdateSpecialEvents(uint32 diff)
     {
-        if (!killer)
-            return;
+        _specialEvents.Update(diff);
 
-        if (Creature* herald = me->FindNearestCreature(NPC_VAZRUDEN_HERALD, 150))
-            ENSURE_AI(boss_vazruden_the_herald, herald->AI())->SentryDownBy(killer);
+        while (uint32 eventId = _specialEvents.ExecuteEvent())
+        {
+            switch (eventId)
+            {
+                case EVENT_INTRO_1:
+                    Talk(SAY_INTRO);
+                    me->SetReactState(REACT_PASSIVE);
+                    me->GetMotionMaster()->MoveIdle();
+                    me->GetMotionMaster()->MovePoint(POINT_CENTER, CenterPos);
+                    break;
+                case EVENT_INTRO_2:
+                    me->HandleEmoteCommand(EMOTE_ONESHOT_LAND);
+                    me->SetDisableGravity(false);
+                    me->UpdateEntry(NPC_NAZAN);
+                    me->SetReactState(REACT_PASSIVE);
+                    DoCastSelf(SPELL_SUMMON_VAZRUDEN);
+                    me->SetDisableGravity(true);
+                    DoCastSelf(SPELL_FLY_WEST);
+                    DoCastSelf(SPELL_LOGIC_TIMER);
+                    DoZoneInCombat();
+                    _isPerformingIntro = false;
+                    break;
+
+                case EVENT_DESCEND_1:
+                    Talk(EMOTE_DESCEND);
+                    me->SetReactState(REACT_PASSIVE);
+                    me->RemoveAurasDueToSpell(SPELL_DRAGON_HOVER);
+                    me->GetMotionMaster()->MoveIdle();
+                    me->GetMotionMaster()->MovePoint(POINT_DESCEND, DescendPos);
+                    me->InterruptNonMeleeSpells(false);
+                    events.Reset();
+                    break;
+                case EVENT_DESCEND_2:
+                    me->GetMotionMaster()->MoveFall(POINT_FALL);
+                    break;
+                case EVENT_DESCEND_3:
+                    me->SetDisableGravity(false);
+                    DoCastSelf(SPELL_HATE_TO_ZERO);
+                    _specialEvents.ScheduleEvent(EVENT_DESCEND_4, 2s);
+                    break;
+                case EVENT_DESCEND_4:
+                    me->SetReactState(REACT_AGGRESSIVE);
+                    DoCastSelf(SPELL_LOGIC_TIMER);
+
+                    _isUnkillable = false;
+
+                    events.ScheduleEvent(EVENT_FIREBALL_GROUND, 0s, 5s);
+                    events.ScheduleEvent(EVENT_CONE_OF_FIRE, 0s, 10s);
+                    if (IsHeroic())
+                        events.ScheduleEvent(EVENT_BELLOWING_ROAR, 2s);
+                    break;
+                default:
+                    break;
+            }
+        }
     }
 
     void UpdateAI(uint32 diff) override
     {
+        UpdateSpecialEvents(diff);
+
+        if (Player* player = SelectVazrudenEncounterPlayer(me))
+            AttackStart(player);
+
         if (!UpdateVictim())
             return;
 
-        if (KidneyShot_Timer <= diff)
+        events.Update(diff);
+
+        if (me->HasUnitState(UNIT_STATE_CASTING))
+            return;
+
+        while (uint32 eventId = events.ExecuteEvent())
         {
-            if (Unit* victim = me->GetVictim())
-                DoCast(victim, SPELL_KIDNEY_SHOT);
-            KidneyShot_Timer = 20000;
+            switch (eventId)
+            {
+                // Fly
+                case EVENT_FLY_TO_LOC:
+                {
+                    me->RemoveAurasDueToSpell(SPELL_DRAGON_HOVER);
+                    me->SetReactState(REACT_PASSIVE);
+
+                    std::vector<uint32> availableFlyToSpells = { SPELL_FLY_NORTH, SPELL_FLY_WEST, SPELL_FLY_EAST };
+
+                    std::erase(availableFlyToSpells, _lastFlyToSpell);
+
+                    uint32 selectedSpell = Trinity::Containers::SelectRandomContainerElement(availableFlyToSpells);
+
+                    _lastFlyToSpell = selectedSpell;
+
+                    DoCastSelf(selectedSpell);
+                    events.Repeat(20s, 30s);
+                    break;
+                }
+
+                // Flying Phase
+                case EVENT_FIREBALL_VICTIM:
+                    if (me->GetReactState() != REACT_PASSIVE)
+                        DoCastVictim(DUNGEON_MODE(SPELL_FIREBALL_VICTIM, SPELL_FIREBALL_VICTIM_H));
+                    events.Repeat(3200ms);
+                    break;
+                case EVENT_FIREBALL_RANDOM:
+                    if (me->GetReactState() != REACT_PASSIVE)
+                        if (Unit* target = SelectTarget(SelectTargetMethod::Random, 0))
+                            DoCast(target, DUNGEON_MODE(SPELL_FIREBALL_RANDOM, SPELL_FIREBALL_RANDOM_H));
+                    events.Repeat(10s, 15s);
+                    break;
+
+                // Ground Phase
+                case EVENT_FIREBALL_GROUND:
+                    if (Unit* target = SelectTarget(SelectTargetMethod::Random, 0))
+                        DoCast(target, DUNGEON_MODE(SPELL_FIREBALL_GROUND, SPELL_FIREBALL_GROUND_H));
+                    events.Repeat(5s, 15s);
+                    break;
+                case EVENT_CONE_OF_FIRE:
+                    DoCastVictim(DUNGEON_MODE(SPELL_CONE_OF_FIRE, SPELL_CONE_OF_FIRE_H));
+                    events.Repeat(10s, 15s);
+                    break;
+                case EVENT_BELLOWING_ROAR:
+                    DoCastSelf(SPELL_BELLOWING_ROAR_H);
+                    events.Repeat(40s, 50s);
+                    break;
+                default:
+                    break;
+            }
+
+            if (me->HasUnitState(UNIT_STATE_CASTING))
+                return;
         }
-        else
-            KidneyShot_Timer -= diff;
 
         DoMeleeAttackIfReady();
     }
 
 private:
-    uint32 KidneyShot_Timer;
+    EventMap _specialEvents;
+    uint32 _lastFlyToSpell;
+    bool _isEncounterStarted;
+    bool _isPerformingIntro;
+    bool _startedDescending;
+    bool _isOtherDead;
+    bool _isUnkillable;
+};
+
+// 17537 - Vazruden
+struct boss_vazruden : public BossAI
+{
+    boss_vazruden(Creature* creature) : BossAI(creature, DATA_VAZRUDEN_THE_HERALD), _isOtherDead(false), _hasCalledNazan(false) { }
+
+    void JustAppeared() override
+    {
+        DoCastSelf(SPELL_DEFENSIVE_STATE);
+        DoZoneInCombat();
+    }
+
+    void JustEngagedWith(Unit* who) override
+    {
+        BossAI::JustEngagedWith(who);
+
+        events.ScheduleEvent(EVENT_SAY_AGGRO, 5s);
+        events.ScheduleEvent(EVENT_REVENGE, 5s, 10s);
+    }
+
+    void DamageTaken(Unit* /*attacker*/, uint32& damage, DamageEffectType /*damageType*/, SpellInfo const* /*spellInfo = nullptr*/) override
+    {
+        if (!_hasCalledNazan && me->HealthBelowPctDamaged(40, damage))
+        {
+            _hasCalledNazan = true;
+            events.ScheduleEvent(EVENT_CALL_NAZAN, 0s);
+        }
+    }
+
+    void DoAction(int32 action) override
+    {
+        if (action == ACTION_OTHER_IS_DEAD)
+            _isOtherDead = true;
+    }
+
+    void EnterEvadeMode(EvadeReason /*why*/) override
+    {
+        Talk(SAY_TAUNT);
+        me->DespawnOrUnsummon();
+
+        instance->SetBossState(DATA_VAZRUDEN_THE_HERALD, FAIL);
+    }
+
+    void KilledUnit(Unit* /*who*/) override
+    {
+        Talk(SAY_SLAY);
+    }
+
+    void JustDied(Unit* /*killer*/) override
+    {
+        if (_isOtherDead)
+            _JustDied();
+
+        Talk(SAY_DEATH);
+
+        DoCastSelf(SPELL_CALL_NAZAN);
+
+        if (Creature* vazruden = instance->GetCreature(DATA_VAZRUDEN_THE_HERALD))
+            vazruden->AI()->DoAction(ACTION_OTHER_IS_DEAD);
+    }
+
+    void UpdateAI(uint32 diff) override
+    {
+        if (Player* player = SelectVazrudenEncounterPlayer(me))
+            AttackStart(player);
+
+        if (!UpdateVictim())
+            return;
+
+        events.Update(diff);
+
+        if (me->HasUnitState(UNIT_STATE_CASTING))
+            return;
+
+        while (uint32 eventId = events.ExecuteEvent())
+        {
+            switch (eventId)
+            {
+                case EVENT_SAY_AGGRO:
+                    Talk(SAY_AGGRO);
+                    break;
+                case EVENT_REVENGE:
+                    DoCastVictim(DUNGEON_MODE(SPELL_REVENGE, SPELL_REVENGE_H));
+                    events.Repeat(5s, 10s);
+                    break;
+                case EVENT_CALL_NAZAN:
+                    DoCastSelf(SPELL_CALL_NAZAN);
+                    break;
+                default:
+                    break;
+            }
+
+            if (me->HasUnitState(UNIT_STATE_CASTING))
+                return;
+        }
+
+        DoMeleeAttackIfReady();
+    }
+
+private:
+    bool _isOtherDead;
+    bool _hasCalledNazan;
+};
+
+// 180125, 181890, 182533 - Liquid Fire
+struct go_vazruden_liquid_fire : public GameObjectAI
+{
+    using GameObjectAI::GameObjectAI;
+
+    void Reset() override
+    {
+        _scheduler.Schedule(0s, [this](TaskContext task)
+        {
+            if (Creature* creature = me->SummonCreature(21252, me->GetPosition(), TEMPSUMMON_TIMED_DESPAWN, 1s))
+                creature->CastSpell(creature, me->GetGOInfo()->trap.spellId);
+            task.Repeat(2s);
+        });
+    }
+
+    void UpdateAI(uint32 diff) override
+    {
+        _scheduler.Update(diff);
+    }
+
+private:
+    TaskScheduler _scheduler;
+};
+
+// 30693 - Call Nazan
+class spell_vazruden_call_nazan : public SpellScript
+{
+    PrepareSpellScript(spell_vazruden_call_nazan);
+
+    void HandleScript(SpellEffIndex /*effIndex*/)
+    {
+        if (Creature* creature = GetHitCreature())
+            creature->AI()->DoAction(ACTION_START_DESCENDING);
+    }
+
+    void Register() override
+    {
+        OnEffectHitTarget += SpellEffectFn(spell_vazruden_call_nazan::HandleScript, EFFECT_0, SPELL_EFFECT_SCRIPT_EFFECT);
+    }
+};
+
+// 30691, 32491 - Fireball
+// 33793, 33794 - Fireball
+// 34653, 36920 - Fireball
+class spell_vazruden_fireball : public SpellScript
+{
+    PrepareSpellScript(spell_vazruden_fireball);
+
+    bool Validate(SpellInfo const* /*spellInfo*/) override
+    {
+        return ValidateSpellInfo({ SPELL_SUMMON_LIQUID_FIRE, SPELL_SUMMON_LIQUID_FIRE_H });
+    }
+
+    void HandleScript(SpellEffIndex /*effIndex*/)
+    {
+        GetHitUnit()->CastSpell(GetHitUnit(), GetHitUnit()->GetMap()->IsHeroic() ? SPELL_SUMMON_LIQUID_FIRE_H : SPELL_SUMMON_LIQUID_FIRE, true);
+    }
+
+    void Register() override
+    {
+        OnEffectHitTarget += SpellEffectFn(spell_vazruden_fireball::HandleScript, EFFECT_1, SPELL_EFFECT_SCRIPT_EFFECT);
+    }
+};
+
+// 30926, 36921 - Cone of Fire
+class spell_vazruden_cone_of_fire : public SpellScript
+{
+    PrepareSpellScript(spell_vazruden_cone_of_fire);
+
+    bool Validate(SpellInfo const* /*spellInfo*/) override
+    {
+        return ValidateSpellInfo({ SPELL_SUMMON_LIQUID_FIRE_CONE });
+    }
+
+    void HandleScript(SpellEffIndex /*effIndex*/)
+    {
+        GetHitUnit()->CastSpell(GetHitUnit(), SPELL_SUMMON_LIQUID_FIRE_CONE, true);
+    }
+
+    void Register() override
+    {
+        OnEffectHitTarget += SpellEffectFn(spell_vazruden_cone_of_fire::HandleScript, EFFECT_1, SPELL_EFFECT_SCRIPT_EFFECT);
+    }
+};
+
+// 30717 - Summon Vazruden
+class spell_vazruden_summon_vazruden : public SpellScript
+{
+    PrepareSpellScript(spell_vazruden_summon_vazruden);
+
+    void SetDest(SpellDestination& dest)
+    {
+        Unit* caster = GetCaster();
+        dest._position.m_positionZ = caster->GetMapHeight(caster->GetPositionX(), caster->GetPositionY(), caster->GetPositionZ());
+    }
+
+    void Register() override
+    {
+        OnDestinationTargetSelect += SpellDestinationTargetSelectFn(spell_vazruden_summon_vazruden::SetDest, EFFECT_0, TARGET_DEST_CASTER_SUMMON);
+    }
 };
 
 void AddSC_boss_vazruden_the_herald()
 {
-    RegisterHellfireRampartsCreatureAI(boss_nazan);
-    RegisterHellfireRampartsCreatureAI(boss_vazruden);
     RegisterHellfireRampartsCreatureAI(boss_vazruden_the_herald);
-    RegisterHellfireRampartsCreatureAI(npc_hellfire_sentry);
+    RegisterHellfireRampartsCreatureAI(boss_vazruden);
+    RegisterHellfireRampartsGameObjectAI(go_vazruden_liquid_fire);
+    RegisterSpellScript(spell_vazruden_call_nazan);
+    RegisterSpellScript(spell_vazruden_fireball);
+    RegisterSpellScript(spell_vazruden_cone_of_fire);
+    RegisterSpellScript(spell_vazruden_summon_vazruden);
 }

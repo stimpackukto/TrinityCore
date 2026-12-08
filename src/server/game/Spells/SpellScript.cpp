@@ -146,9 +146,7 @@ std::string _SpellScript::EffectNameCheck::ToString()
         case SPELL_EFFECT_ANY:
             return "SPELL_EFFECT_ANY";
         default:
-            char num[10];
-            sprintf (num, "%u", effName);
-            return num;
+            return Trinity::StringFormat("SPELL_EFFECT_{}", effName);
     }
 }
 
@@ -169,9 +167,7 @@ std::string _SpellScript::EffectAuraNameCheck::ToString()
         case SPELL_AURA_ANY:
             return "SPELL_AURA_ANY";
         default:
-            char num[10];
-            sprintf (num, "%u", effAurName);
-            return num;
+            return Trinity::StringFormat("SPELL_AURA_{}", effAurName);
     }
 }
 
@@ -526,6 +522,17 @@ int64 SpellScript::GetUnitTargetCountForEffect(SpellEffIndex effect) const
         return 0;
     }
     return m_spell->GetUnitTargetCountForEffect(effect);
+}
+
+int32 SpellScript::GetUnitTargetIndexForEffect(ObjectGuid const& target, SpellEffIndex effect) const
+{
+    if (!IsAfterTargetSelectionPhase())
+    {
+        TC_LOG_ERROR("scripts", "Script: `{}` Spell: `{}`: function SpellScript::GetUnitTargetIndexForEffect was called, but function has no effect in current hook! (spell has not selected targets yet)",
+            m_scriptName->c_str(), m_scriptSpellId);
+        return 0;
+    }
+    return m_spell->GetUnitTargetIndexForEffect(target, effect);
 }
 
 int64 SpellScript::GetGameObjectTargetCountForEffect(SpellEffIndex effect) const

@@ -33,6 +33,7 @@
  spell_game_over*/
 
 #include "CellImpl.h"
+#include "SpellPackets.h"
 #include "GameObjectAI.h"
 #include "GridNotifiersImpl.h"
 #include "InstanceScript.h"
@@ -1215,14 +1216,16 @@ struct spell_move_cooldown : public SpellScript
             return;
         if (Creature* creature = caster->ToCreature())
         {
-            WorldPacket data;
             uint32 spellIdMove = creature->GetCreatureTemplate()->spells[0];
             uint32 spellIdFacing = creature->GetCreatureTemplate()->spells[1];
-            caster->GetSpellHistory()->BuildCooldownPacket(data, SPELL_COOLDOWN_FLAG_NONE, spellIdMove, 15000);
-            owner->SendDirectMessage(&data);
-            data.clear();
-            caster->GetSpellHistory()->BuildCooldownPacket(data, SPELL_COOLDOWN_FLAG_NONE, spellIdFacing, 15000);
-            owner->SendDirectMessage(&data);
+
+            WorldPackets::Spells::SpellCooldown spellCooldown;
+            spellCooldown.Caster = caster->GetGUID();
+            spellCooldown.Flags = SPELL_COOLDOWN_FLAG_NONE;
+            spellCooldown.SpellCooldowns.emplace_back(spellIdMove, 15000u);
+            spellCooldown.SpellCooldowns.emplace_back(spellIdFacing, 15000u);
+
+            owner->SendDirectMessage(spellCooldown.Write());
         }
     }
 

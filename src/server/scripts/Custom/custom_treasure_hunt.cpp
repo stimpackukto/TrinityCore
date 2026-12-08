@@ -684,7 +684,7 @@ namespace
             state.returnZ = player->GetPositionZ();
             state.returnO = player->GetOrientation();
             state.originalPhaseMask = player->GetPhaseMask();
-            state.originalRaidDifficulty = player->GetRaidDifficulty();
+            state.originalRaidDifficulty = player->GetRaidDifficultyID();
             state.originalPvpFlags = uint8(player->GetPvpFlags());
             state.originalInFFAPvPArea = player->pvpInfo.IsInFFAPvPArea;
             state.originalInNoPvPArea = player->pvpInfo.IsInNoPvPArea;
@@ -710,11 +710,11 @@ namespace
             if (player->GetGroupInvite())
                 player->UninviteFromGroup();
 
-            player->SetRaidDifficulty(TREASURE_DIFFICULTY);
+            player->SetRaidDifficultyID(TREASURE_DIFFICULTY);
 
             if (!player->BindToInstance(_instanceSave, false))
             {
-                player->SetRaidDifficulty(state.originalRaidDifficulty);
+                player->SetRaidDifficultyID(state.originalRaidDifficulty);
                 SendJoinFail(player, "보물찾기 인스턴스 귀속에 실패했습니다.");
                 return false;
             }
@@ -2119,7 +2119,7 @@ namespace
             player->UpdatePvPState(true);
 
             player->SetPhaseMask(state.originalPhaseMask ? state.originalPhaseMask : 1, true);
-            player->SetRaidDifficulty(state.originalRaidDifficulty);
+            player->SetRaidDifficultyID(state.originalRaidDifficulty);
             player->UpdateHomebindTime(0);
 
             if (unbindEventInstance)

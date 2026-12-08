@@ -650,7 +650,7 @@ public:
 
 		std::string mapName = mapEntry ? mapEntry->MapName[0] : "Unknown";
 
-		uint8 diff = map->GetDifficulty();
+		uint8 diff = map->GetDifficultyID();
 		std::string difficulty;
 
 		if (map->IsRaid())
@@ -3563,7 +3563,7 @@ namespace
         if (map->IsRaid())
             return false;
 
-        if (ONLY_HEROIC_DUNGEON && player->GetDungeonDifficulty() != DUNGEON_DIFFICULTY_HEROIC)
+        if (ONLY_HEROIC_DUNGEON && player->GetDungeonDifficultyID() != DUNGEON_DIFFICULTY_HEROIC)
             return false;
 
         return true;

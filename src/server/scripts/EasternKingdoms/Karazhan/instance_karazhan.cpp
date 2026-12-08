@@ -15,13 +15,6 @@
  * with this program. If not, see <http://www.gnu.org/licenses/>.
  */
 
-/* ScriptData
-SDName: Instance_Karazhan
-SD%Complete: 70
-SDComment: Instance Script for Karazhan to help in various encounters. @todo GameObject visibility for Opera event.
-SDCategory: Karazhan
-EndScriptData */
-
 #include "ScriptMgr.h"
 #include "ScriptedCreature.h"
 #include "Creature.h"
@@ -54,17 +47,29 @@ enum TimedEvents
     EVENT_CHESS_WIN
 };
 
+static constexpr ObjectData creatureData[] =
+{
+    { NPC_ECHO_OF_MEDIVH, DATA_ECHO_OF_MEDIVH },
+    { NPC_BARNES,                 DATA_BARNES                },
+    { NPC_JULIANNE,               DATA_JULIANNE              },
+    { NPC_ROMULO,                 DATA_ROMULO                },
+    { 0,                          0                          } // END
+};
+
+static constexpr ObjectData gameObjectData[] =
+{
+    { GO_STAGE_CURTAIN,           DATA_GO_STAGE_CURTAIN      },
+    { GO_STAGE_DOOR_LEFT,         DATA_GO_STAGE_DOOR_LEFT    },
+    { GO_STAGE_DOOR_RIGHT,        DATA_GO_STAGE_DOOR_RIGHT   },
+    { GO_SIDE_ENTRANCE_DOOR,      DATA_GO_SIDE_ENTRANCE_DOOR },
+    { 0,                          0                          } // END
+};
+
 const Position OptionalSpawn[] =
 {
     { -10960.981445f, -1940.138428f, 46.178097f, 4.12f  }, // Hyakiss the Lurker
     { -10945.769531f, -2040.153320f, 49.474438f, 0.077f }, // Shadikith the Glider
     { -10899.903320f, -2085.573730f, 49.474449f, 1.38f  }  // Rokad the Ravager
-};
-
-ObjectData const creatureData[] =
-{
-    { NPC_ECHO_OF_MEDIVH,          DATA_ECHO_OF_MEDIVH },
-    { 0,                           0                   }
 };
 
 DoorData const doorData[] =
@@ -102,10 +107,8 @@ public:
             SetHeaders(DataHeader);
             SetBossNumber(EncounterCount);
             LoadDoorData(doorData);
-            LoadObjectData(creatureData, nullptr);
-
-            // 1 - OZ, 2 - HOOD, 3 - RAJ, this never gets altered.
-            OperaEvent = urand(EVENT_OZ, EVENT_RAJ);
+            LoadObjectData(creatureData, gameObjectData);
+            OperaEvent = RAND(EVENT_HOOD, EVENT_OZ, EVENT_RAJ);
             TeamInInstance = map->GetTeamInInstance();
             OzDeathCount = 0;
             OptionalBossCount = 0;
@@ -252,6 +255,10 @@ public:
         {
             switch (type)
             {
+            case DATA_OPERA_VARIATION:
+                OperaEvent = data;
+                break;
+            case DATA_OPERA_OZ_DEATH_COUNT:
             case DATA_OPERA_OZ_DEATHCOUNT:
                 switch (data)
                 {
@@ -293,16 +300,30 @@ public:
 
             switch (type)
             {
-            case DATA_OPERA_PERFORMANCE:
-                if (state == DONE)
-                {
-                    HandleGameObject(StageDoorLeftGUID, true);
-                    HandleGameObject(StageDoorRightGUID, true);
-                    if (GameObject* sideEntrance = instance->GetGameObject(SideEntranceDoor))
-                        sideEntrance->RemoveFlag(GO_FLAG_LOCKED);
-                    UpdateEncounterStateForKilledCreature(16812, nullptr);
-                }
-                break;
+                case DATA_OPERA_PERFORMANCE:
+                    if (state == DONE)
+                    {
+                        if (GameObject* go = GetGameObject(DATA_GO_STAGE_DOOR_LEFT))
+                            HandleGameObject(ObjectGuid::Empty, true, go);
+                        if (GameObject* go = GetGameObject(DATA_GO_STAGE_DOOR_RIGHT))
+                            HandleGameObject(ObjectGuid::Empty, true, go);
+                        if (GameObject* go = GetGameObject(DATA_GO_SIDE_ENTRANCE_DOOR))
+                            go->ActivateObject(GameObjectActions::Unlock);
+                        if (Creature* barnes = GetCreature(DATA_BARNES))
+                            barnes->AI()->DoAction(ACTION_OPERA_FINISHED);
+                        UpdateEncounterStateForKilledCreature(NPC_BARNES, nullptr);
+                    }
+                    else if (state == FAIL)
+                    {
+                        OzDeathCount = 0;
+                        if (GameObject* go = GetGameObject(DATA_GO_STAGE_DOOR_LEFT))
+                            HandleGameObject(ObjectGuid::Empty, true, go);
+                        if (GameObject* go = GetGameObject(DATA_GO_STAGE_CURTAIN))
+                            HandleGameObject(ObjectGuid::Empty, false, go);
+                        if (Creature* barnes = GetCreature(DATA_BARNES))
+                            barnes->AI()->DoAction(ACTION_OPERA_FINISHED);
+                    }
+                    break;
             case DATA_CHESS:
                 switch (state)
                 {
@@ -357,6 +378,8 @@ public:
 
         void OnGameObjectCreate(GameObject* go) override
         {
+            InstanceScript::OnGameObjectCreate(go);
+
             switch (go->GetEntry())
             {
             case GO_STAGE_CURTAIN:
@@ -364,8 +387,8 @@ public:
                 break;
             case GO_STAGE_DOOR_LEFT:
                 StageDoorLeftGUID = go->GetGUID();
-                if (GetBossState(DATA_OPERA_PERFORMANCE) == DONE)
-                    go->SetGoState(GO_STATE_ACTIVE);
+                if (GetBossState(DATA_OPERA_PERFORMANCE) == DONE || GetBossState(DATA_OPERA_PERFORMANCE) == FAIL)
+                    HandleGameObject(ObjectGuid::Empty, true, go);
                 break;
             case GO_STAGE_DOOR_RIGHT:
                 StageDoorRightGUID = go->GetGUID();
@@ -397,9 +420,7 @@ public:
             case GO_SIDE_ENTRANCE_DOOR:
                 SideEntranceDoor = go->GetGUID();
                 if (GetBossState(DATA_OPERA_PERFORMANCE) == DONE)
-                    go->SetFlag(GO_FLAG_LOCKED);
-                else
-                    go->RemoveFlag(GO_FLAG_LOCKED);
+                    go->ActivateObject(GameObjectActions::Unlock);
                 break;
             case GO_DUST_COVERED_CHEST:
                 DustCoveredChest = go->GetGUID();
@@ -423,6 +444,7 @@ public:
 
         void OnGameObjectRemove(GameObject* go) override
         {
+            InstanceScript::OnGameObjectRemove(go);
             switch (go->GetEntry())
             {
             case GO_GAMESMANS_HALL_EXIT_DOOR:
@@ -437,8 +459,10 @@ public:
         {
             switch (type)
             {
+            case DATA_OPERA_VARIATION:
             case DATA_OPERA_PERFORMANCE:
                 return OperaEvent;
+            case DATA_OPERA_OZ_DEATH_COUNT:
             case DATA_OPERA_OZ_DEATHCOUNT:
                 return OzDeathCount;
             case DATA_TEAM_IN_INSTANCE:
@@ -495,7 +519,7 @@ public:
                 return GetChessMovementSquare();
             }
 
-            return ObjectGuid::Empty;
+            return InstanceScript::GetGuidData(type);
         }
 
         void Update(uint32 diff) override
@@ -850,16 +874,12 @@ public:
         uint32 OperaEvent;
         uint32 OzDeathCount;
         uint32 OptionalBossCount;
-        ObjectGuid CurtainGUID;
-        ObjectGuid StageDoorLeftGUID;
-        ObjectGuid StageDoorRightGUID;
         ObjectGuid KilrekGUID;
         ObjectGuid TerestianGUID;
         ObjectGuid MoroesGUID;
         ObjectGuid NightbaneGUID;
         ObjectGuid LibraryDoor;                 // Door at Shade of Aran
         ObjectGuid MassiveDoor;                 // Door at Netherspite
-        ObjectGuid SideEntranceDoor;            // Side Entrance
         ObjectGuid GamesmansDoor;               // Door before Chess
         ObjectGuid GamesmansExitDoor;           // Door after Chess
         ObjectGuid NetherspaceDoor;             // Door at Malchezaar
@@ -884,6 +904,10 @@ public:
         GuidVector ChessHordeStalkerGUIDs;
 
 		bool ChessChestSpawned;
+        ObjectGuid CurtainGUID;
+        ObjectGuid StageDoorLeftGUID;
+        ObjectGuid StageDoorRightGUID;
+        ObjectGuid SideEntranceDoor;
     };
 };
 

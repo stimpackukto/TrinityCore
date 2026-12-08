@@ -73,7 +73,7 @@ namespace PersonalShop
 
     static void Notify(Player* player, std::string const& message)
     {
-        player->GetSession()->SendNotification(message.c_str());
+        player->GetSession()->SendNotification("%s", message.c_str());
     }
 
     static bool IsPriceInputAction(uint32 action)

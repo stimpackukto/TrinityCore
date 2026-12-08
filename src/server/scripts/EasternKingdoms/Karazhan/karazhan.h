@@ -67,13 +67,23 @@ enum KZData
     DATA_CHESS_MOVEMENT_SQUARE       = 33,
     DATA_CHESS_MOVE_TO_SIDES         = 34,
     DATA_CHESS_VICTORY_CONTROLLER    = 35,
-    DATA_ECHO_OF_MEDIVH              = 36
+    DATA_ECHO_OF_MEDIVH              = 36,
+
+    // Upstream opera data; keep existing STIMPACK chess IDs stable.
+    DATA_BARNES = 37,
+    DATA_JULIANNE = 38,
+    DATA_ROMULO = 39,
+    DATA_OPERA_VARIATION = 40,
+    DATA_OPERA_OZ_DEATH_COUNT = 41,
+    DATA_GO_STAGE_CURTAIN = 42,
+    DATA_GO_STAGE_DOOR_LEFT = 43,
+    DATA_GO_STAGE_DOOR_RIGHT = 44
 };
 
 enum KZOperaEvents
 {
-    EVENT_OZ                        = 1,
-    EVENT_HOOD                      = 2,
+    EVENT_HOOD                      = 1,
+    EVENT_OZ                        = 2,
     EVENT_RAJ                       = 3
 };
 
@@ -84,6 +94,9 @@ enum KZMiscCreatures
     NPC_SHADIKITH_THE_GLIDER        = 16180,
     NPC_TERESTIAN_ILLHOOF           = 15688,
     NPC_MOROES                      = 15687,
+    NPC_BARNES                      = 16812,
+    NPC_JULIANNE                    = 17534,
+    NPC_ROMULO                      = 17533,
     NPC_NIGHTBANE                   = 17225,
     NPC_ATTUMEN_UNMOUNTED           = 15550,
     NPC_ATTUMEN_MOUNTED             = 16152,
@@ -202,6 +215,11 @@ enum KZChessSounds
     SOUND_ID_CHEAT_1                = 10357,
     SOUND_ID_CHEAT_2                = 10358,
     SOUND_ID_CHEAT_3                = 10359
+};
+
+enum KZActionIds
+{
+    ACTION_OPERA_FINISHED           = 1681200
 };
 
 enum KZMisc
