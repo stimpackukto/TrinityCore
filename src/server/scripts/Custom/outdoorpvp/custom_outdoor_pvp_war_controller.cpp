@@ -6,6 +6,8 @@
 #include "CustomRP.h"
 #include "DatabaseEnv.h"
 #include "GameObject.h"
+#include "GearScore.h"
+#include "PvPBalance.h"
 #include "Log.h"
 #include "Map.h"
 #include "MapManager.h"
@@ -352,6 +354,48 @@ namespace
             }
 
             UpdateActiveWar(now, tickSeconds);
+        }
+
+        void HandleWarEquipmentChanged(Player* player)
+        {
+            if (!player || !IsPlayerInCurrentWarBalanceArea(player))
+                return;
+
+            uint64 guid = player->GetGUID().GetCounter();
+
+            auto itr = m_balanceParticipants.find(guid);
+
+            if (itr == m_balanceParticipants.end())
+                return;
+
+            uint32 currentScore =
+                PvPBalance::GearScore::Calculate(*player);
+
+            // Keep the highest equipment power during participation.
+            if (currentScore <= itr->second.GearScore)
+                return;
+
+            itr->second.GearScore = currentScore;
+            m_balanceGearScoreHistory[guid] = currentScore;
+
+            RecalculateWarBalanceBuff();
+        }
+
+        void RestoreWarBalanceBuff(Player* player)
+        {
+            if (!player || !player->IsAlive())
+                return;
+
+            if (!IsPlayerInCurrentWarBalanceArea(player))
+                return;
+
+            uint64 guid = player->GetGUID().GetCounter();
+
+            if (m_balanceParticipants.find(guid) ==
+                m_balanceParticipants.end())
+                return;
+
+            ApplyWarBalanceBuffToPlayer(player);
         }
 
         void OnPlayerLogin(Player* player)
@@ -1028,6 +1072,7 @@ namespace
             m_nagrandRewardTargetsLocked = false;
             m_nagrandRewardTargetTeam = TEAM_ID_NEUTRAL;
 
+            m_balanceGearScoreHistory.clear();
             m_balanceParticipants.clear();
             m_balanceBuffTeam = TEAM_ID_NEUTRAL;
             m_balanceBuffStacks = 0;
@@ -1219,9 +1264,20 @@ namespace
                 int32 teamId = int32(player->GetTeamId());
                 auto itr = m_balanceParticipants.find(guid);
 
-                if (itr == m_balanceParticipants.end() || itr->second != teamId)
+                if (itr == m_balanceParticipants.end() ||
+                    itr->second.TeamId != teamId)
                 {
-                    m_balanceParticipants[guid] = teamId;
+                    uint32 gearScore =
+                        PvPBalance::GearScore::Calculate(*player);
+
+                    uint32& recordedGearScore =
+                        m_balanceGearScoreHistory[guid];
+
+                    if (gearScore > recordedGearScore)
+                        recordedGearScore = gearScore;
+
+                    m_balanceParticipants[guid] =
+                        { teamId, recordedGearScore };
                     changed = true;
                 }
             }
@@ -1231,11 +1287,10 @@ namespace
 
                 if (itr != m_balanceParticipants.end())
                 {
+                    RemoveWarBalanceBuff(player);
                     m_balanceParticipants.erase(itr);
                     changed = true;
                 }
-
-                RemoveWarBalanceBuff(player);
             }
 
             if (recalculate && changed)
@@ -1252,38 +1307,11 @@ namespace
             uint64 guid = player->GetGUID().GetCounter();
             bool changed = m_balanceParticipants.erase(guid) > 0;
 
-            RemoveWarBalanceBuff(player);
-
             if (changed)
+            {
+                RemoveWarBalanceBuff(player);
                 RecalculateWarBalanceBuff();
-        }
-
-        uint32 GetWarBalanceTenacityStack(uint32 highCount, uint32 lowCount) const
-        {
-            if (lowCount == 0)
-                return 0;
-
-            if (highCount <= lowCount)
-                return 0;
-
-            uint32 ratio = (highCount * 100) / lowCount;
-
-            if (ratio < 150)
-                return 0;
-
-            if (ratio < 200)
-                return 1;
-
-            if (ratio < 250)
-                return 2;
-
-            if (ratio < 300)
-                return 3;
-
-            if (ratio < 400)
-                return 4;
-
-            return OUTDOOR_WAR_TENACITY_MAX_STACK;
+            }
         }
 
         void RecalculateWarBalanceBuff()
@@ -1296,29 +1324,36 @@ namespace
                 return;
             }
 
-            uint32 allianceCount = 0;
-            uint32 hordeCount = 0;
+            PvPBalance::TeamPower alliance;
+            PvPBalance::TeamPower horde;
 
             for (auto const& pair : m_balanceParticipants)
             {
-                if (pair.second == int32(TEAM_ALLIANCE))
-                    ++allianceCount;
-                else if (pair.second == int32(TEAM_HORDE))
-                    ++hordeCount;
+                BalanceParticipant const& participant = pair.second;
+
+                if (participant.TeamId == int32(TEAM_ALLIANCE))
+                    alliance.AddPlayer(participant.GearScore);
+                else if (participant.TeamId == int32(TEAM_HORDE))
+                    horde.AddPlayer(participant.GearScore);
             }
 
             int32 newBuffTeam = TEAM_ID_NEUTRAL;
             uint32 newBuffStacks = 0;
 
-            if (allianceCount > hordeCount && hordeCount > 0)
+            if (alliance.PlayerCount && horde.PlayerCount)
             {
-                newBuffTeam = int32(TEAM_HORDE);
-                newBuffStacks = GetWarBalanceTenacityStack(allianceCount, hordeCount);
-            }
-            else if (hordeCount > allianceCount && allianceCount > 0)
-            {
-                newBuffTeam = int32(TEAM_ALLIANCE);
-                newBuffStacks = GetWarBalanceTenacityStack(hordeCount, allianceCount);
+                auto comparison =
+                    PvPBalance::BalanceEngine::Compare(alliance, horde);
+
+                newBuffStacks =
+                    PvPBalance::BalanceEngine::CalculateTenacityStack(
+                        alliance.EquipmentPower,
+                        horde.EquipmentPower);
+
+                if (comparison.WeakerSide == -1)
+                    newBuffTeam = int32(TEAM_ALLIANCE);
+                else if (comparison.WeakerSide == 1)
+                    newBuffTeam = int32(TEAM_HORDE);
             }
 
             if (newBuffStacks == 0)
@@ -1335,7 +1370,19 @@ namespace
             HashMapHolder<Player>::MapType const& players = ObjectAccessor::GetPlayers();
 
             for (auto const& pair : players)
-                ApplyWarBalanceBuffToPlayer(pair.second);
+            {
+                Player* player = pair.second;
+
+                if (!player)
+                    continue;
+
+                if (m_balanceParticipants.find(
+                    player->GetGUID().GetCounter()) ==
+                    m_balanceParticipants.end())
+                    continue;
+
+                ApplyWarBalanceBuffToPlayer(player);
+            }
         }
 
         void ApplyWarBalanceBuffToPlayer(Player* player)
@@ -1347,10 +1394,7 @@ namespace
             auto itr = m_balanceParticipants.find(guid);
 
             if (itr == m_balanceParticipants.end())
-            {
-                RemoveWarBalanceBuff(player);
                 return;
-            }
 
             if (m_balanceBuffTeam == TEAM_ID_NEUTRAL || m_balanceBuffStacks == 0)
             {
@@ -1358,7 +1402,7 @@ namespace
                 return;
             }
 
-            if (itr->second != m_balanceBuffTeam)
+            if (itr->second.TeamId != m_balanceBuffTeam)
             {
                 RemoveWarBalanceBuff(player);
                 return;
@@ -1372,13 +1416,25 @@ namespace
             if (!player || !player->IsInWorld())
                 return;
 
-            RemoveWarBalanceBuff(player);
+            if (!player->IsAlive())
+                return;
 
             if (stacks == 0)
+            {
+                RemoveWarBalanceBuff(player);
                 return;
+            }
 
             if (stacks > OUTDOOR_WAR_TENACITY_MAX_STACK)
                 stacks = OUTDOOR_WAR_TENACITY_MAX_STACK;
+
+            if (Aura* aura = player->GetAura(OUTDOOR_WAR_TENACITY_SPELL))
+            {
+                if (aura->GetStackAmount() != stacks)
+                    aura->SetStackAmount(uint8(stacks));
+
+                return;
+            }
 
             player->CastSpell(player, OUTDOOR_WAR_TENACITY_SPELL, true);
 
@@ -1399,7 +1455,19 @@ namespace
             HashMapHolder<Player>::MapType const& players = ObjectAccessor::GetPlayers();
 
             for (auto const& pair : players)
-                RemoveWarBalanceBuff(pair.second);
+            {
+                Player* player = pair.second;
+
+                if (!player)
+                    continue;
+
+                if (m_balanceParticipants.find(
+                    player->GetGUID().GetCounter()) ==
+                    m_balanceParticipants.end())
+                    continue;
+
+                RemoveWarBalanceBuff(player);
+            }
         }
 
         void TickHellfireParticipants(uint64 now, uint32 tickSeconds)
@@ -2010,7 +2078,14 @@ namespace
 
         int32 m_balanceBuffTeam = TEAM_ID_NEUTRAL;
         uint32 m_balanceBuffStacks = 0;
-        std::unordered_map<uint64, int32> m_balanceParticipants;
+        struct BalanceParticipant
+        {
+            int32 TeamId;
+            uint32 GearScore;
+        };
+
+        std::unordered_map<uint64, BalanceParticipant> m_balanceParticipants;
+        std::unordered_map<uint64, uint32> m_balanceGearScoreHistory;
 
         uint32 m_updateTimer = 0;
 
@@ -2038,6 +2113,16 @@ namespace
     {
     public:
         custom_outdoor_pvp_war_playerscript() : PlayerScript("custom_outdoor_pvp_war_playerscript") { }
+
+        void OnPlayerEquipmentChanged(Player* player) override
+        {
+            OutdoorPvpWarMgr::Instance().HandleWarEquipmentChanged(player);
+        }
+
+        void OnPlayerResurrected(Player* player) override
+        {
+            OutdoorPvpWarMgr::Instance().RestoreWarBalanceBuff(player);
+        }
 
         void OnLogin(Player* player, bool /*firstLogin*/) override
         {

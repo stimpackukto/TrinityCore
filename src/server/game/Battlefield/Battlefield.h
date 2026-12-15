@@ -260,6 +260,9 @@ class TC_GAME_API Battlefield : public ZoneScript
         /// Return true if battle is start, false if battle is not started
         bool IsWarTime() const { return m_isActive; }
 
+        virtual void HandleGearScoreEquipmentChanged(Player* /*player*/) { }
+        virtual void RestoreGearScoreBalanceBuff(Player* /*player*/) { }
+
         /// Enable or Disable battlefield
         void ToggleBattlefield(bool enable) { m_IsEnabled = enable; }
         /// Return if battlefield is enable

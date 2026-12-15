@@ -19,6 +19,7 @@
 #define BATTLEFIELD_WG_
 
 #include "Battlefield.h"
+#include <map>
 
 namespace WorldPackets
 {
@@ -388,6 +389,9 @@ class BattlefieldWG : public Battlefield
         void PromotePlayer(Player* killer);
 
         void UpdateTenacity();
+
+        void HandleGearScoreEquipmentChanged(Player* player) override;
+        void RestoreGearScoreBalanceBuff(Player* player) override;
         void ProcessEvent(WorldObject* obj, uint32 eventId) override;
 
         bool FindAndRemoveVehicleFromList(Unit* vehicle);
@@ -433,7 +437,9 @@ class BattlefieldWG : public Battlefield
 		void ShowTrashMobs();
 
         TeamId m_tenacityTeam;
-        uint32 m_tenacityStack;
+        int32 m_tenacityStack;
+
+        std::map<ObjectGuid, uint32> m_playerGearScores;
         uint32 m_saveTimer;
 
         ObjectGuid m_titansRelicGUID;

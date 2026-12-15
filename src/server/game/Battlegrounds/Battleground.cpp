@@ -1,3 +1,5 @@
+#include "GearScore.h"
+#include "PvPBalance.h"
 /*
  * This file is part of the TrinityCore Project. See AUTHORS file for Copyright information
  *
@@ -461,6 +463,7 @@ inline void Battleground::_ProcessJoin(uint32 diff)
         if (StartMessageIds[BG_STARTING_EVENT_FOURTH])
             SendBroadcastText(StartMessageIds[BG_STARTING_EVENT_FOURTH], CHAT_MSG_BG_SYSTEM_NEUTRAL);
         SetStatus(STATUS_IN_PROGRESS);
+        UpdateGearScoreBalance();
         SetStartDelayTime(StartDelayTimes[BG_STARTING_EVENT_FOURTH]);
 
         // Remove preparation
@@ -722,6 +725,7 @@ void Battleground::EndBattleground(uint32 winner)
     }
 
     SetStatus(STATUS_WAIT_LEAVE);
+    ClearGearScoreBalance();
     //we must set it this way, because end time is sent in packet!
     SetRemainingTime(TIME_AUTOCLOSE_BATTLEGROUND);
 
@@ -844,6 +848,7 @@ void Battleground::RemovePlayerAtLeave(ObjectGuid guid, bool Transport, bool Sen
     {
         UpdatePlayersCountByTeam(team, true);               // -1 player
         m_Players.erase(itr);
+        // Keep equipment history until match ends.
         // check if the player was a participant of the match, or only entered through gm command (goname)
         participant = true;
     }
@@ -886,6 +891,7 @@ void Battleground::RemovePlayerAtLeave(ObjectGuid guid, bool Transport, bool Sen
         BattlegroundQueueTypeId bgQueueTypeId = BattlegroundMgr::BGQueueTypeId(GetTypeID(), GetBracketId(), GetArenaType());
         if (player)
         {
+            player->RemoveAurasDueToSpell(58549);
             player->ClearAfkReports();
 
             // if arena, remove the specific arena auras
@@ -945,6 +951,9 @@ void Battleground::RemovePlayerAtLeave(ObjectGuid guid, bool Transport, bool Sen
         TC_LOG_DEBUG("bg.battleground", "Removed player {} from Battleground.", player->GetName());
     }
 
+    if (participant)
+        UpdateGearScoreBalance();
+
     //battleground object will be deleted next Battleground::Update() call
 }
 
@@ -966,6 +975,7 @@ void Battleground::Reset()
     m_InvitedHorde = 0;
     m_InBGFreeSlotQueue = false;
 
+    ClearGearScoreBalance();
     m_Players.clear();
 
     for (BattlegroundScoreMap::const_iterator itr = PlayerScores.begin(); itr != PlayerScores.end(); ++itr)
@@ -1047,6 +1057,17 @@ void Battleground::AddPlayer(Player* player)
     // setup BG group membership
     PlayerAddedToBGCheckIfBGIsRunning(player);
     AddOrSetPlayerToCorrectBgGroup(player, team);
+
+    uint32& recordedGearScore =
+        m_pvpGearScores[player->GetGUID()];
+
+    uint32 currentGearScore =
+        PvPBalance::GearScore::Calculate(*player);
+
+    if (currentGearScore > recordedGearScore)
+        recordedGearScore = currentGearScore;
+
+    UpdateGearScoreBalance();
 }
 
 // this method adds player to his team's bg group, or sets his correct group if player is already in bg group
@@ -1095,6 +1116,19 @@ void Battleground::EventPlayerLoggedIn(Player* player)
         }
     }
     m_Players[guid].OfflineRemoveTime = 0;
+
+    if (GetStatus() < STATUS_WAIT_LEAVE)
+    {
+        uint32& recordedGearScore = m_pvpGearScores[guid];
+
+        uint32 currentGearScore =
+            PvPBalance::GearScore::Calculate(*player);
+
+        if (currentGearScore > recordedGearScore)
+            recordedGearScore = currentGearScore;
+    }
+
+    UpdateGearScoreBalance();
     PlayerAddedToBGCheckIfBGIsRunning(player);
     // if battleground is starting, then add preparation aura
     // we don't have to do that, because preparation aura isn't removed when player logs out
@@ -1110,6 +1144,9 @@ void Battleground::EventPlayerLoggedOut(Player* player)
     // player is correct pointer, it is checked in WorldSession::LogoutPlayer()
     m_OfflineQueue.push_back(player->GetGUID());
     m_Players[guid].OfflineRemoveTime = GameTime::GetGameTime() + MAX_OFFLINE_TIME;
+
+    player->RemoveAurasDueToSpell(58549);
+    UpdateGearScoreBalance();
     if (GetStatus() == STATUS_IN_PROGRESS)
     {
         // drop flag and handle other cleanups
@@ -1635,6 +1672,7 @@ void Battleground::EndNow()
 {
     RemoveFromBGFreeSlotQueue();
     SetStatus(STATUS_WAIT_LEAVE);
+    ClearGearScoreBalance();
     SetRemainingTime(0);
 }
 
@@ -1847,4 +1885,147 @@ bool Battleground::CheckAchievementCriteriaMeet(uint32 criteriaId, Player const*
 uint8 Battleground::GetUniqueBracketId() const
 {
     return GetMinLevel() / 10;
+}
+
+
+// STIMPACK: compare total equipment power of assigned PvP teams.
+void Battleground::UpdateGearScoreBalance()
+{
+    if (GetStatus() != STATUS_IN_PROGRESS)
+        return;
+
+    constexpr uint32 TenacitySpell = 58549;
+
+    PvPBalance::TeamPower alliance;
+    PvPBalance::TeamPower horde;
+
+    for (auto const& entry : m_Players)
+    {
+        if (entry.second.OfflineRemoveTime)
+            continue;
+
+        auto score = m_pvpGearScores.find(entry.first);
+
+        if (score == m_pvpGearScores.end())
+            continue;
+
+        if (entry.second.Team == ALLIANCE)
+            alliance.AddPlayer(score->second);
+        else if (entry.second.Team == HORDE)
+            horde.AddPlayer(score->second);
+    }
+
+    uint32 weakerTeam = 0;
+    uint32 stacks = 0;
+
+    if (alliance.PlayerCount && horde.PlayerCount)
+    {
+        auto comparison =
+            PvPBalance::BalanceEngine::Compare(alliance, horde);
+
+        stacks =
+            PvPBalance::BalanceEngine::CalculateTenacityStack(
+                alliance.EquipmentPower,
+                horde.EquipmentPower);
+
+        if (comparison.WeakerSide == -1)
+            weakerTeam = ALLIANCE;
+        else if (comparison.WeakerSide == 1)
+            weakerTeam = HORDE;
+    }
+
+    m_pvpBalanceTeam = weakerTeam;
+    m_pvpBalanceStacks = stacks;
+
+    for (auto const& entry : m_Players)
+    {
+        if (entry.second.OfflineRemoveTime)
+            continue;
+
+        Player* player = ObjectAccessor::FindPlayer(entry.first);
+
+        if (!player)
+            continue;
+
+        if (stacks && entry.second.Team == weakerTeam)
+            player->SetAuraStack(TenacitySpell, player, stacks);
+        else
+            player->RemoveAurasDueToSpell(TenacitySpell);
+    }
+}
+
+void Battleground::ClearGearScoreBalance()
+{
+    m_pvpBalanceTeam = 0;
+    m_pvpBalanceStacks = 0;
+
+    constexpr uint32 TenacitySpell = 58549;
+
+    for (auto const& entry : m_Players)
+    {
+        if (entry.second.OfflineRemoveTime)
+            continue;
+
+        if (Player* player = ObjectAccessor::FindPlayer(entry.first))
+            player->RemoveAurasDueToSpell(TenacitySpell);
+    }
+
+    m_pvpGearScores.clear();
+}
+
+
+void Battleground::HandleGearScoreEquipmentChanged(Player* player)
+{
+    if (!player || GetStatus() >= STATUS_WAIT_LEAVE)
+        return;
+
+    auto participant = m_Players.find(player->GetGUID());
+
+    if (participant == m_Players.end() ||
+        participant->second.OfflineRemoveTime)
+        return;
+
+    auto score = m_pvpGearScores.find(player->GetGUID());
+
+    if (score == m_pvpGearScores.end())
+        return;
+
+    uint32 currentScore =
+        PvPBalance::GearScore::Calculate(*player);
+
+    // Never reduce recorded power during the current match.
+    if (currentScore <= score->second)
+        return;
+
+    score->second = currentScore;
+
+    UpdateGearScoreBalance();
+}
+
+void Battleground::RestoreGearScoreBalanceBuff(Player* player)
+{
+    if (!player || !player->IsAlive() ||
+        GetStatus() != STATUS_IN_PROGRESS)
+        return;
+
+    auto participant = m_Players.find(player->GetGUID());
+
+    if (participant == m_Players.end() ||
+        participant->second.OfflineRemoveTime)
+        return;
+
+    constexpr uint32 TenacitySpell = 58549;
+
+    if (m_pvpBalanceStacks &&
+        participant->second.Team == m_pvpBalanceTeam)
+    {
+        player->SetAuraStack(
+            TenacitySpell,
+            player,
+            m_pvpBalanceStacks);
+    }
+    else
+    {
+        player->RemoveAurasDueToSpell(TenacitySpell);
+    }
 }

@@ -1,3 +1,8 @@
+#include "PvPBalance.h"
+#include "GearScore.h"
+#include "BattlefieldMgr.h"
+#include "Battlefield.h"
+#include "Battleground.h"
 /*
  * This file is part of the TrinityCore Project. See AUTHORS file for Copyright information
  *
@@ -1876,13 +1881,83 @@ void ScriptMgr::OnPlayerDuelRequest(Player* target, Player* challenger)
     FOREACH_SCRIPT(PlayerScript)->OnDuelRequest(target, challenger);
 }
 
+namespace
+{
+    void UpdateDuelGearScoreBalance(Player* first, Player* second)
+    {
+        if (!first || !second || !first->duel || !second->duel)
+            return;
+
+        if (!first->duel->GearScoreBalanceActive ||
+            !second->duel->GearScoreBalanceActive)
+            return;
+
+        constexpr uint32 TenacitySpell = 58549;
+
+        uint32 firstPower = first->duel->GearScorePower;
+        uint32 secondPower = second->duel->GearScorePower;
+
+        uint32 stacks =
+            PvPBalance::BalanceEngine::CalculateTenacityStack(
+                firstPower, secondPower);
+
+        if (stacks && firstPower < secondPower)
+        {
+            second->RemoveAurasDueToSpell(TenacitySpell);
+            first->SetAuraStack(TenacitySpell, first, stacks);
+        }
+        else if (stacks && secondPower < firstPower)
+        {
+            first->RemoveAurasDueToSpell(TenacitySpell);
+            second->SetAuraStack(TenacitySpell, second, stacks);
+        }
+        else
+        {
+            first->RemoveAurasDueToSpell(TenacitySpell);
+            second->RemoveAurasDueToSpell(TenacitySpell);
+        }
+    }
+}
+
 void ScriptMgr::OnPlayerDuelStart(Player* player1, Player* player2)
 {
+    // Do not override a battleground or outdoor war aura.
+    if (player1 && player2 && player1->duel && player2->duel &&
+        !player1->GetBattleground() &&
+        !player2->GetBattleground() &&
+        !player1->HasAura(58549) &&
+        !player2->HasAura(58549) &&
+        !sBattlefieldMgr->GetBattlefieldToZoneId(player1->GetZoneId()) &&
+        !sBattlefieldMgr->GetBattlefieldToZoneId(player2->GetZoneId()))
+    {
+        player1->duel->GearScorePower =
+            PvPBalance::GearScore::Calculate(*player1);
+
+        player2->duel->GearScorePower =
+            PvPBalance::GearScore::Calculate(*player2);
+
+        player1->duel->GearScoreBalanceActive = true;
+        player2->duel->GearScoreBalanceActive = true;
+
+        UpdateDuelGearScoreBalance(player1, player2);
+    }
+
     FOREACH_SCRIPT(PlayerScript)->OnDuelStart(player1, player2);
 }
 
 void ScriptMgr::OnPlayerDuelEnd(Player* winner, Player* loser, DuelCompleteType type)
 {
+    for (Player* player : { winner, loser })
+    {
+        if (!player || !player->duel ||
+            !player->duel->GearScoreBalanceActive)
+            continue;
+
+        player->duel->GearScoreBalanceActive = false;
+        player->duel->GearScorePower = 0;
+        player->RemoveAurasDueToSpell(58549);
+    }
+
     FOREACH_SCRIPT(PlayerScript)->OnDuelEnd(winner, loser, type);
 }
 
@@ -1969,6 +2044,43 @@ void ScriptMgr::OnPlayerUpdateZone(Player* player, uint32 newZone, uint32 newAre
 void ScriptMgr::OnQuestStatusChange(Player* player, uint32 questId)
 {
     FOREACH_SCRIPT(PlayerScript)->OnQuestStatusChange(player, questId);
+}
+
+void ScriptMgr::OnPlayerEquipmentChanged(Player* player)
+{
+    if (player && player->duel &&
+        player->duel->GearScoreBalanceActive)
+    {
+        uint32 currentPower =
+            PvPBalance::GearScore::Calculate(*player);
+
+        if (currentPower > player->duel->GearScorePower)
+        {
+            player->duel->GearScorePower = currentPower;
+
+            UpdateDuelGearScoreBalance(
+                player, player->duel->Opponent);
+        }
+    }
+
+    if (Battleground* bg = player->GetBattleground())
+        bg->HandleGearScoreEquipmentChanged(player);
+    else if (Battlefield* battlefield =
+        sBattlefieldMgr->GetBattlefieldToZoneId(player->GetZoneId()))
+        battlefield->HandleGearScoreEquipmentChanged(player);
+
+    FOREACH_SCRIPT(PlayerScript)->OnPlayerEquipmentChanged(player);
+}
+
+void ScriptMgr::OnPlayerResurrected(Player* player)
+{
+    if (Battleground* bg = player->GetBattleground())
+        bg->RestoreGearScoreBalanceBuff(player);
+    else if (Battlefield* battlefield =
+        sBattlefieldMgr->GetBattlefieldToZoneId(player->GetZoneId()))
+        battlefield->RestoreGearScoreBalanceBuff(player);
+
+    FOREACH_SCRIPT(PlayerScript)->OnPlayerResurrected(player);
 }
 
 void ScriptMgr::OnPlayerRepop(Player* player)

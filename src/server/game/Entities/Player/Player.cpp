@@ -1242,6 +1242,14 @@ void Player::UpdateInvisibilityDrunkDetect()
 
 void Player::Update(uint32 p_time)
 {
+
+    // STIMPACK: notify only after equipment operations complete.
+    if (IsInWorld() && m_pvpEquipmentDirty)
+    {
+        m_pvpEquipmentDirty = false;
+        sScriptMgr->OnPlayerEquipmentChanged(this);
+    }
+
     if (!IsInWorld())
         return;
 
@@ -4817,6 +4825,8 @@ void Player::ResurrectPlayer(float restore_percent, bool applySickness)
 
     // recast lost by death auras of any items held in the inventory
     CastAllObtainSpells();
+
+    sScriptMgr->OnPlayerResurrected(this);
 
     if (!applySickness)
         return;
@@ -12339,6 +12349,10 @@ Item* Player::EquipItem(uint16 pos, Item* pItem, bool update)
     if (slot == EQUIPMENT_SLOT_MAINHAND || slot == EQUIPMENT_SLOT_OFFHAND)
         CheckTitanGripPenalty();
 
+    if (IsInWorld() && bag == INVENTORY_SLOT_BAG_0 &&
+        slot < EQUIPMENT_SLOT_END)
+        m_pvpEquipmentDirty = true;
+
     // only for full equip instead adding to stack
     UpdateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_EQUIP_ITEM, pItem->GetEntry());
     UpdateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_EQUIP_EPIC_ITEM, slot, pItem->GetEntry());
@@ -12355,6 +12369,11 @@ void Player::QuickEquipItem(uint16 pos, Item* pItem)
 
         uint8 slot = pos & 255;
         VisualizeItem(slot, pItem);
+
+        if (IsInWorld() &&
+            (pos >> 8) == INVENTORY_SLOT_BAG_0 &&
+            slot < EQUIPMENT_SLOT_END)
+            m_pvpEquipmentDirty = true;
 
         if (IsInWorld())
         {
@@ -12497,6 +12516,10 @@ void Player::RemoveItem(uint8 bag, uint8 slot, bool update)
             }
 
             m_items[slot] = nullptr;
+
+            if (IsInWorld() && slot < EQUIPMENT_SLOT_END)
+                m_pvpEquipmentDirty = true;
+
             SetGuidValue(PLAYER_FIELD_INV_SLOT_HEAD + (slot * 2), ObjectGuid::Empty);
 
             if (slot < EQUIPMENT_SLOT_END)

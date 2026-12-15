@@ -1,3 +1,5 @@
+#include "GearScore.h"
+#include "PvPBalance.h"
 /*
  * This file is part of the TrinityCore Project. See AUTHORS file for Copyright information
  *
@@ -2181,6 +2183,10 @@ bool BattlefieldWG::Update(uint32 diff)
 
 void BattlefieldWG::OnBattleStart()
 {
+    m_playerGearScores.clear();
+    m_tenacityTeam = TEAM_NEUTRAL;
+    m_tenacityStack = 0;
+
 	HideTrashMobs();
 	RemoveSingleEliteDemolisher();
 	RemoveWintergraspDefenderWorkshopMines(this);
@@ -2327,6 +2333,10 @@ void BattlefieldWG::UpdateDefenderPortals()
 
 void BattlefieldWG::OnBattleEnd(bool endByTimer)
 {
+    m_playerGearScores.clear();
+    m_tenacityTeam = TEAM_NEUTRAL;
+    m_tenacityStack = 0;
+
 	ClearWGResurrectQueue();
 	RemoveSingleEliteDemolisher();
 	RemoveWintergraspDefenderWorkshopMines(this);
@@ -2771,6 +2781,15 @@ void BattlefieldWG::RemoveAurasFromPlayer(Player* player)
 
 void BattlefieldWG::OnPlayerJoinWar(Player* player)
 {
+    uint32& recordedGearScore =
+        m_playerGearScores[player->GetGUID()];
+
+    uint32 currentGearScore =
+        PvPBalance::GearScore::Calculate(*player);
+
+    if (currentGearScore > recordedGearScore)
+        recordedGearScore = currentGearScore;
+
     RemoveAurasFromPlayer(player);
 	ApplyWintergraspControlPhase(player);
 
@@ -2806,6 +2825,9 @@ void BattlefieldWG::OnPlayerJoinWar(Player* player)
 
 void BattlefieldWG::OnPlayerLeaveWar(Player* player)
 {
+    // Keep equipment history until battle ends.
+    player->RemoveAurasDueToSpell(SPELL_TENACITY);
+
 	RemovePlayerFromWGResurrectQueue(player->GetGUID());
 	player->RemoveAurasDueToSpell(SPELL_SPIRITUAL_IMMUNITY);
 
@@ -3031,35 +3053,69 @@ void BattlefieldWG::UpdateVehicleCountWG()
 
 void BattlefieldWG::UpdateTenacity()
 {
-    uint32 alliancePlayers = m_PlayersInWar[TEAM_ALLIANCE].size();
-	uint32 hordePlayers = m_PlayersInWar[TEAM_HORDE].size();
-	int32 newStack = 0;
+    PvPBalance::TeamPower alliance;
+    PvPBalance::TeamPower horde;
 
-	if (alliancePlayers && hordePlayers)
-	{
-		uint32 diff = alliancePlayers > hordePlayers
-			? alliancePlayers - hordePlayers
-			: hordePlayers - alliancePlayers;
+    for (ObjectGuid const& guid : m_PlayersInWar[TEAM_ALLIANCE])
+    {
+        auto itr = m_playerGearScores.find(guid);
 
-		uint32 stack = diff;
+        if (itr != m_playerGearScores.end())
+            alliance.AddPlayer(itr->second);
+    }
 
-		if (stack > 5)
-			stack = 5;
+    for (ObjectGuid const& guid : m_PlayersInWar[TEAM_HORDE])
+    {
+        auto itr = m_playerGearScores.find(guid);
 
-		if (alliancePlayers < hordePlayers)
-			newStack = int32(stack);      // 얼라이언스가 적음
-		else if (alliancePlayers > hordePlayers)
-			newStack = -int32(stack);     // 호드가 적음
-	}
+        if (itr != m_playerGearScores.end())
+            horde.AddPlayer(itr->second);
+    }
 
-    if (newStack == int32(m_tenacityStack))
+    int32 newStack = 0;
+
+    if (alliance.PlayerCount && horde.PlayerCount)
+    {
+        auto comparison =
+            PvPBalance::BalanceEngine::Compare(alliance, horde);
+
+        uint32 stacks =
+            PvPBalance::BalanceEngine::CalculateTenacityStack(
+                alliance.EquipmentPower,
+                horde.EquipmentPower);
+
+        if (comparison.WeakerSide == -1)
+            newStack = int32(stacks);
+        else if (comparison.WeakerSide == 1)
+            newStack = -int32(stacks);
+    }
+
+    // Apply the existing buff to newly joined players
+    // even when the team balance has not changed.
+    if (newStack == m_tenacityStack)
+    {
+        if (newStack && m_tenacityTeam != TEAM_NEUTRAL)
+        {
+            uint32 stacks = newStack > 0 ? newStack : -newStack;
+
+            for (ObjectGuid const& guid :
+                m_PlayersInWar[m_tenacityTeam])
+            {
+                if (Player* player = ObjectAccessor::FindPlayer(guid))
+                    if (!player->HasAura(SPELL_TENACITY))
+                        player->SetAuraStack(
+                            SPELL_TENACITY, player, stacks);
+            }
+        }
+
         return;
+    }
 
     m_tenacityStack = newStack;
     // Remove old buff
     if (m_tenacityTeam != TEAM_NEUTRAL)
     {
-        for (auto itr = m_players[m_tenacityTeam].begin(); itr != m_players[m_tenacityTeam].end(); ++itr)
+        for (auto itr = m_PlayersInWar[m_tenacityTeam].begin(); itr != m_PlayersInWar[m_tenacityTeam].end(); ++itr)
             if (Player* player = ObjectAccessor::FindPlayer(*itr))
                 if (player->GetLevel() >= m_MinLevel)
                     player->RemoveAurasDueToSpell(SPELL_TENACITY);
@@ -5684,4 +5740,64 @@ void AddSC_BF_wintergrasp() {
     new npc_wg_give_promotion_credit();
 	new npc_wg_tower_cannon_ai();
 	new npc_wg_elite_demolisher_ai();
+}
+
+// STIMPACK: equipment power cannot decrease during battle.
+void BattlefieldWG::HandleGearScoreEquipmentChanged(Player* player)
+{
+    if (!player || !IsWarTime())
+        return;
+
+    TeamId team = player->GetTeamId();
+
+    if (team != TEAM_ALLIANCE && team != TEAM_HORDE)
+        return;
+
+    if (m_PlayersInWar[team].find(player->GetGUID()) ==
+        m_PlayersInWar[team].end())
+        return;
+
+    auto itr = m_playerGearScores.find(player->GetGUID());
+
+    if (itr == m_playerGearScores.end())
+        return;
+
+    uint32 currentScore =
+        PvPBalance::GearScore::Calculate(*player);
+
+    if (currentScore <= itr->second)
+        return;
+
+    itr->second = currentScore;
+
+    UpdateTenacity();
+}
+
+void BattlefieldWG::RestoreGearScoreBalanceBuff(Player* player)
+{
+    if (!player || !player->IsAlive() || !IsWarTime())
+        return;
+
+    TeamId team = player->GetTeamId();
+
+    if (team != TEAM_ALLIANCE && team != TEAM_HORDE)
+        return;
+
+    if (m_PlayersInWar[team].find(player->GetGUID()) ==
+        m_PlayersInWar[team].end())
+        return;
+
+    if (team == m_tenacityTeam && m_tenacityStack)
+    {
+        uint32 stacks = m_tenacityStack > 0
+            ? m_tenacityStack
+            : -m_tenacityStack;
+
+        player->SetAuraStack(
+            SPELL_TENACITY, player, stacks);
+    }
+    else
+    {
+        player->RemoveAurasDueToSpell(SPELL_TENACITY);
+    }
 }

@@ -1,3 +1,4 @@
+#include <map>
 /*
  * This file is part of the TrinityCore Project. See AUTHORS file for Copyright information
  *
@@ -486,6 +487,9 @@ class TC_GAME_API Battleground
         uint32 GetOtherTeam(uint32 teamId) const;
         bool IsPlayerInBattleground(ObjectGuid guid) const;
 
+        void HandleGearScoreEquipmentChanged(Player* player);
+        void RestoreGearScoreBalanceBuff(Player* player);
+
         bool ToBeDeleted() const { return m_SetDeleteThis; }
         void SetDeleteThis() { m_SetDeleteThis = true; }
 
@@ -540,6 +544,14 @@ class TC_GAME_API Battleground
 
         // Player lists, those need to be accessible by inherited classes
         BattlegroundPlayerMap m_Players;
+
+        std::map<ObjectGuid, uint32> m_pvpGearScores;
+
+        uint32 m_pvpBalanceTeam = 0;
+        uint32 m_pvpBalanceStacks = 0;
+
+        void UpdateGearScoreBalance();
+        void ClearGearScoreBalance();
         // Spirit Guide guid + Player list GUIDS
         std::map<ObjectGuid, GuidVector> m_ReviveQueue;
 

@@ -283,6 +283,9 @@ struct DuelInfo
     DuelState State = DUEL_STATE_CHALLENGED;
     time_t StartTime = 0;
     time_t OutOfBoundsTime = 0;
+
+    bool GearScoreBalanceActive = false;
+    uint32 GearScorePower = 0;
 };
 
 struct Areas
@@ -2021,6 +2024,11 @@ class TC_GAME_API Player : public Unit, public GridObject<Player>
         uint32 GetBattlegroundId()  const                { return m_bgData.bgInstanceID; }
         BattlegroundTypeId GetBattlegroundTypeId() const { return m_bgData.bgTypeID; }
         Battleground* GetBattleground() const;
+
+    private:
+        bool m_pvpEquipmentDirty = false;
+
+    public:
 
         bool InBattlegroundQueue(bool ignoreArena = false) const;
         bool IsDeserter() const { return HasAura(26013); }
