@@ -36,111 +36,6 @@
 #include "World.h"
 #include "WorldPacket.h"
 
-namespace
-{
-    bool QuestRequiresItem(Quest const* quest, uint32 itemId)
-    {
-        if (!quest || !itemId)
-            return false;
-
-        for (uint8 i = 0; i < QUEST_ITEM_OBJECTIVES_COUNT; ++i)
-        {
-            if (quest->RequiredItemId[i] == itemId)
-                return true;
-        }
-
-        return false;
-    }
-
-    bool QuestUsesItem(Quest const* quest, uint32 itemId)
-    {
-        if (!quest || !itemId)
-            return false;
-
-        if (quest->GetSrcItemId() == itemId)
-            return true;
-
-        return QuestRequiresItem(quest, itemId);
-    }
-
-    bool IsCleanupTargetQuestItem(uint32 itemId)
-    {
-        if (!itemId)
-            return false;
-
-        ItemTemplate const* itemTemplate = sObjectMgr->GetItemTemplate(itemId);
-        if (!itemTemplate)
-            return false;
-
-        return itemTemplate->GetClass() == ITEM_CLASS_QUEST;
-    }
-
-    bool PlayerHasOtherActiveQuestThatUsesItem(Player* player, uint32 itemId, uint32 currentQuestId)
-    {
-        if (!player || !itemId)
-            return false;
-
-        for (uint8 slot = 0; slot < MAX_QUEST_LOG_SIZE; ++slot)
-        {
-            uint32 activeQuestId = player->GetQuestSlotQuestId(slot);
-
-            if (!activeQuestId || activeQuestId == currentQuestId)
-                continue;
-
-            Quest const* activeQuest = sObjectMgr->GetQuestTemplate(activeQuestId);
-            if (QuestUsesItem(activeQuest, itemId))
-                return true;
-        }
-
-        return false;
-    }
-
-    void CleanupQuestRequiredItems(Player* player, Quest const* quest, uint32 questId, Quest const* nextQuestToKeep = nullptr)
-    {
-        if (!player || !quest)
-            return;
-
-        for (uint8 i = 0; i < QUEST_ITEM_OBJECTIVES_COUNT; ++i)
-        {
-            uint32 itemId = quest->RequiredItemId[i];
-
-            if (!itemId)
-                continue;
-
-            if (!IsCleanupTargetQuestItem(itemId))
-                continue;
-
-            bool alreadyChecked = false;
-            for (uint8 j = 0; j < i; ++j)
-            {
-                if (quest->RequiredItemId[j] == itemId)
-                {
-                    alreadyChecked = true;
-                    break;
-                }
-            }
-
-            if (alreadyChecked)
-                continue;
-
-            if (PlayerHasOtherActiveQuestThatUsesItem(player, itemId, questId))
-                continue;
-
-            if (QuestUsesItem(nextQuestToKeep, itemId))
-                continue;
-
-            uint32 count = player->GetItemCount(itemId, true);
-
-            if (!count)
-                continue;
-
-            // 퀘스트 완료 후 더 이상 필요 없는 RequiredItemId 퀘스트 아이템은 보유 수량 전체 삭제
-            // 다른 진행 중 퀘스트 또는 다음 연계 퀘스트가 RequiredItem/SourceItem으로 쓰면 유지
-            player->DestroyItemCount(itemId, count, true, false);
-        }
-    }
-}
-
 void WorldSession::HandleQuestgiverStatusQueryOpcode(WorldPackets::Quest::QuestGiverStatusQuery& packet)
 {
     QuestGiverStatus questStatus = DIALOG_STATUS_NONE;
@@ -390,8 +285,6 @@ void WorldSession::HandleQuestgiverChooseRewardOpcode(WorldPacket& recvData)
         {
             _player->RewardQuest(quest, reward, object);
 
-            Quest const* nextQuestToKeep = nullptr;
-
             switch (object->GetTypeId())
             {
                 case TYPEID_UNIT:
@@ -400,8 +293,6 @@ void WorldSession::HandleQuestgiverChooseRewardOpcode(WorldPacket& recvData)
 
                     if (Quest const* nextQuest = _player->GetNextQuest(questgiver, quest))
                     {
-                        nextQuestToKeep = nextQuest;
-
                         if (_player->CanTakeQuest(nextQuest, false))
                         {
                             if (nextQuest->IsAutoAccept() && _player->CanAddQuest(nextQuest, true))
@@ -421,8 +312,6 @@ void WorldSession::HandleQuestgiverChooseRewardOpcode(WorldPacket& recvData)
 
                     if (Quest const* nextQuest = _player->GetNextQuest(questGiver, quest))
                     {
-                        nextQuestToKeep = nextQuest;
-
                         if (_player->CanTakeQuest(nextQuest, false))
                         {
                             if (nextQuest->IsAutoAccept() && _player->CanAddQuest(nextQuest, true))
@@ -440,7 +329,6 @@ void WorldSession::HandleQuestgiverChooseRewardOpcode(WorldPacket& recvData)
                     break;
             }
 
-            CleanupQuestRequiredItems(_player, quest, questId, nextQuestToKeep);
         }
     }
     else
