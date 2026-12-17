@@ -2838,6 +2838,10 @@ void GameObject::GetRespawnPosition(float &x, float &y, float &z, float* ori /* 
 
 float GameObject::GetInteractionDistance() const
 {
+    // Quest 10144: Portal Grimh and Portal Kaalez are large structures.
+    if (GetEntry() == 184414 || GetEntry() == 184415)
+        return 15.0f;
+
     switch (GetGoType())
     {
         case GAMEOBJECT_TYPE_AREADAMAGE:
@@ -2919,6 +2923,12 @@ std::string GameObject::GetDebugInfo() const
 
 bool GameObject::IsAtInteractDistance(Player const* player, SpellInfo const* spell) const
 {
+    // Quest 10144: also extend the range of Kingston's Primers (spell 34387)
+    // for these two portals without changing the spell's range elsewhere.
+    if ((GetEntry() == 184414 || GetEntry() == 184415) &&
+        (!spell || spell->Id == 34387))
+        return IsAtInteractDistance(*player, 15.0f);
+
     if (spell || (spell = GetSpellForLock(player)))
     {
         float maxRange = spell->GetMaxRange(spell->IsPositive());
