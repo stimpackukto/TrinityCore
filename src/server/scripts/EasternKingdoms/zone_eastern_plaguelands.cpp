@@ -125,16 +125,22 @@ public:
             StopCaravan(false);
         }
 
+        void JustEngagedWith(Unit* who) override
+        {
+            if (!who || _finished || _failed)
+                return;
+
+            me->SetReactState(REACT_AGGRESSIVE);
+            AttackStart(who);
+        }
+
         void DamageTaken(Unit* attacker, uint32& /*damage*/, DamageEffectType /*damageType*/, SpellInfo const* /*spellInfo*/) override
         {
             if (!attacker || _finished || _failed)
                 return;
 
-            if (me->HasReactState(REACT_PASSIVE))
-                me->SetReactState(REACT_AGGRESSIVE);
-
-            if (!me->IsEngaged())
-                AttackStart(attacker);
+            me->SetReactState(REACT_AGGRESSIVE);
+            AttackStart(attacker);
         }
 
         void MoveInLineOfSight(Unit* who) override
@@ -182,7 +188,7 @@ public:
                 }
             }
 
-            if (me->GetVictim())
+            if (UpdateVictim())
                 DoMeleeAttackIfReady();
         }
     };
@@ -201,16 +207,22 @@ public:
 
         void Reset() override { me->SetReactState(REACT_PASSIVE); }
 
+        void JustEngagedWith(Unit* who) override
+        {
+            if (!who)
+                return;
+
+            me->SetReactState(REACT_AGGRESSIVE);
+            AttackStart(who);
+        }
+
         void DamageTaken(Unit* attacker, uint32& /*damage*/, DamageEffectType /*damageType*/, SpellInfo const* /*spellInfo*/) override
         {
             if (!attacker)
                 return;
 
-            if (me->HasReactState(REACT_PASSIVE))
-                me->SetReactState(REACT_AGGRESSIVE);
-
-            if (!me->IsEngaged())
-                AttackStart(attacker);
+            me->SetReactState(REACT_AGGRESSIVE);
+            AttackStart(attacker);
         }
 
         void MoveInLineOfSight(Unit* who) override
@@ -227,7 +239,7 @@ public:
 
         void UpdateAI(uint32 /*diff*/) override
         {
-            if (me->GetVictim())
+            if (UpdateVictim())
                 DoMeleeAttackIfReady();
         }
     };
