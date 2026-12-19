@@ -1549,8 +1549,121 @@ class spell_icecrown_forcecast_bridenbrad_ascension : public SpellScript
     }
 };
 
+/*######
+## Quest 13043: The Sum Is Greater than the Parts - Nergeld (30403)
+## Vehicle encounter previously handled by SmartAI action lists 3040300/3040301.
+######*/
+
+enum NergeldEncounter
+{
+    SPELL_NERGELD_FREEZE_ANIM = 59037,
+    EVENT_NERGELD_UNFREEZE = 1,
+    EVENT_NERGELD_FIRST_WAVE = 2,
+    EVENT_NERGELD_SECOND_WAVE = 3,
+    EVENT_NERGELD_THIRD_WAVE = 4,
+    EVENT_NERGELD_FOURTH_WAVE = 5
+};
+
+struct npc_nergeld : public ScriptedAI
+{
+    npc_nergeld(Creature* creature) : ScriptedAI(creature) { }
+
+    EventMap _nergeldEvents;
+    ObjectGuid _passengerGuid;
+    bool _encounterStarted = false;
+
+    void Reset() override
+    {
+        _nergeldEvents.Reset();
+        _passengerGuid.Clear();
+        _encounterStarted = false;
+        me->SetReactState(REACT_PASSIVE);
+        me->CastSpell(me, SPELL_NERGELD_FREEZE_ANIM, true);
+    }
+
+    void PassengerBoarded(Unit* passenger, int8 /*seatId*/, bool apply) override
+    {
+        if (!passenger || !passenger->ToPlayer())
+            return;
+
+        if (apply)
+        {
+            if (_encounterStarted)
+                return;
+
+            _encounterStarted = true;
+            _passengerGuid = passenger->GetGUID();
+            _nergeldEvents.Reset();
+            Talk(0);
+            me->SetReactState(REACT_AGGRESSIVE);
+
+            // Only remove the spawn animation after the rider is actually seated.
+            _nergeldEvents.ScheduleEvent(EVENT_NERGELD_UNFREEZE, 2s);
+            _nergeldEvents.ScheduleEvent(EVENT_NERGELD_FIRST_WAVE, 10s);
+            _nergeldEvents.ScheduleEvent(EVENT_NERGELD_SECOND_WAVE, 30s);
+            _nergeldEvents.ScheduleEvent(EVENT_NERGELD_THIRD_WAVE, 50s);
+            _nergeldEvents.ScheduleEvent(EVENT_NERGELD_FOURTH_WAVE, 70s);
+        }
+        else if (passenger->GetGUID() == _passengerGuid)
+        {
+            _nergeldEvents.Reset();
+            _passengerGuid.Clear();
+            _encounterStarted = false;
+            Talk(1);
+            me->DespawnOrUnsummon(10s);
+        }
+    }
+
+    void JustDied(Unit* /*killer*/) override
+    {
+        _nergeldEvents.Reset();
+        _passengerGuid.Clear();
+        _encounterStarted = false;
+    }
+
+    void UpdateAI(uint32 diff) override
+    {
+        _nergeldEvents.Update(diff);
+
+        while (uint32 eventId = _nergeldEvents.ExecuteEvent())
+        {
+            if (!_encounterStarted)
+                break;
+
+            switch (eventId)
+            {
+                case EVENT_NERGELD_UNFREEZE:
+                {
+                    Unit* passenger = ObjectAccessor::GetUnit(*me, _passengerGuid);
+                    if (passenger && passenger->GetVehicleBase() == me)
+                        me->RemoveAurasDueToSpell(SPELL_NERGELD_FREEZE_ANIM);
+                    break;
+                }
+                case EVENT_NERGELD_FIRST_WAVE:
+                    me->SummonCreatureGroup(0);
+                    break;
+                case EVENT_NERGELD_SECOND_WAVE:
+                    me->SummonCreatureGroup(1);
+                    break;
+                case EVENT_NERGELD_THIRD_WAVE:
+                    me->SummonCreatureGroup(2);
+                    break;
+                case EVENT_NERGELD_FOURTH_WAVE:
+                    me->SummonCreatureGroup(3);
+                    break;
+                default:
+                    break;
+            }
+        }
+
+        if (UpdateVictim())
+            DoMeleeAttackIfReady();
+    }
+};
+
 void AddSC_icecrown()
 {
+    RegisterCreatureAI(npc_nergeld);
     RegisterCreatureAI(npc_argent_valiant);
     RegisterCreatureAI(npc_guardian_pavilion);
     RegisterCreatureAI(npc_tournament_training_dummy);
