@@ -1843,6 +1843,15 @@ class spell_shadowmoon_fel_reaver_destroy_infernals : public SpellScript
             if (!infernal->IsAlive() || !sentinel->IsWithinDistInMap(infernal, 100.0f))
                 continue;
 
+            // 38055 has only a script effect; without damage the infernal
+            // remains alive even though quest credit was awarded.
+            // Apply an actual lethal hit from the controlled sentinel first.
+            // Do not grant credit or respawn the NPC if it survived the hit.
+            Unit::DealDamage(sentinel, infernal, infernal->GetHealth(), nullptr,
+                DIRECT_DAMAGE, SPELL_SCHOOL_MASK_NORMAL, nullptr, false);
+            if (infernal->IsAlive())
+                continue;
+
             controller->KilledMonsterCredit(21959);
             infernal->DespawnOrUnsummon(0ms, 30s);
 
