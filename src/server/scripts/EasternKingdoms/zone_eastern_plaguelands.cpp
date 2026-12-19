@@ -184,7 +184,10 @@ public:
                     if (Creature* chambers = me->SummonCreature(NPC_FIELD_MARSHAL_CHAMBERS,
                         2853.93f, -3872.10f, 108.221f, 4.13643f,
                         TEMPSUMMON_TIMED_DESPAWN, 11min))
+                    {
+                        chambers->setActive(true);
                         chambers->GetMotionMaster()->MovePath(CHAMBERS_PATH, false);
+                    }
                 }
             }
 
