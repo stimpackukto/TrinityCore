@@ -372,5 +372,6 @@ class TC_GAME_API GameObject : public WorldObject, public GridObject<GameObject>
 
         GameObjectAI* m_AI;
         bool m_respawnCompatibilityMode;
+        uint32 _bindingStoneRefreshTimer = 0; // Quest 2681 stones only
 };
 #endif
