@@ -16,6 +16,9 @@
  */
 
 #include "ScriptMgr.h"
+#include "ScriptedCreature.h"
+#include "MotionMaster.h"
+#include <list>
 #include "SpellScript.h"
 #include "Unit.h"
 
@@ -50,7 +53,166 @@ class spell_eastern_plaguelands_test_fetid_skull : public SpellScript
     }
 };
 
+
+/*######
+## Quest 9165: Writ of Safe Passage - Guard Didier's supply caravan
+######*/
+
+enum DidierCaravan
+{
+    NPC_GUARD_DIDIER = 16226,
+    NPC_CARAVAN_MULE = 16232,
+    NPC_FIELD_MARSHAL_CHAMBERS = 16254,
+    SPELL_MARK_OF_DIDIER = 28114,
+    DATA_MULE_DIED = 1,
+    EVENT_SUMMON_CHAMBERS = 1,
+    CHAMBERS_PATH = 91650020
+};
+
+class npc_guard_didier : public CreatureScript
+{
+public:
+    npc_guard_didier() : CreatureScript("npc_guard_didier") { }
+
+    struct npc_guard_didierAI : public ScriptedAI
+    {
+        npc_guard_didierAI(Creature* creature) : ScriptedAI(creature) { }
+
+        EventMap _events;
+        bool _finished = false;
+        bool _failed = false;
+
+        void JustAppeared() override
+        {
+            _events.Reset();
+            _finished = false;
+            _failed = false;
+            me->SetReactState(REACT_PASSIVE);
+            me->RemoveNpcFlag(UNIT_NPC_FLAG_QUESTGIVER);
+        }
+
+        void StopCaravan(bool despawnLeader)
+        {
+            me->GetMotionMaster()->MoveIdle();
+            std::list<Creature*> mules;
+            GetCreatureListWithEntryInGrid(mules, me, NPC_CARAVAN_MULE, 65.0f);
+            for (Creature* mule : mules)
+            {
+                mule->RemoveAurasDueToSpell(SPELL_MARK_OF_DIDIER);
+                mule->DespawnOrUnsummon(90s);
+            }
+
+            me->RemoveAurasDueToSpell(SPELL_MARK_OF_DIDIER);
+            if (despawnLeader)
+                me->DespawnOrUnsummon(90s);
+        }
+
+        void SetData(uint32 type, uint32 data) override
+        {
+            if (type != DATA_MULE_DIED || !data || _finished || _failed)
+                return;
+
+            _failed = true;
+            _events.Reset();
+            StopCaravan(true);
+        }
+
+        void JustDied(Unit* /*killer*/) override
+        {
+            _failed = true;
+            _events.Reset();
+            StopCaravan(false);
+        }
+
+        void DamageTaken(Unit* attacker, uint32& /*damage*/, DamageEffectType /*damageType*/, SpellInfo const* /*spellInfo*/) override
+        {
+            if (attacker && me->HasReactState(REACT_PASSIVE))
+                me->SetReactState(REACT_AGGRESSIVE);
+        }
+
+        void WaypointReached(uint32 waypointId, uint32 /*pathId*/) override
+        {
+            if (_failed || _finished)
+                return;
+
+            if (waypointId == 2)
+                me->RemoveNpcFlag(UNIT_NPC_FLAG_QUESTGIVER);
+            else if (waypointId == 6)
+            {
+                me->CastSpell(me, SPELL_MARK_OF_DIDIER, true);
+                std::list<Creature*> mules;
+                GetCreatureListWithEntryInGrid(mules, me, NPC_CARAVAN_MULE, 65.0f);
+                for (Creature* mule : mules)
+                    mule->CastSpell(mule, SPELL_MARK_OF_DIDIER, true);
+            }
+            else if (waypointId == 53)
+            {
+                _finished = true;
+                me->GetMotionMaster()->MoveIdle();
+                me->RemoveAurasDueToSpell(SPELL_MARK_OF_DIDIER);
+                me->SetNpcFlag(UNIT_NPC_FLAG_QUESTGIVER);
+                _events.ScheduleEvent(EVENT_SUMMON_CHAMBERS, 10min);
+            }
+        }
+
+        void UpdateAI(uint32 diff) override
+        {
+            _events.Update(diff);
+            while (uint32 eventId = _events.ExecuteEvent())
+            {
+                if (eventId == EVENT_SUMMON_CHAMBERS && _finished && !_failed)
+                {
+                    if (Creature* chambers = me->SummonCreature(NPC_FIELD_MARSHAL_CHAMBERS,
+                        2853.93f, -3872.10f, 108.221f, 4.13643f,
+                        TEMPSUMMON_TIMED_DESPAWN, 11min))
+                        chambers->GetMotionMaster()->MovePath(CHAMBERS_PATH, false);
+                }
+            }
+
+            if (me->GetVictim())
+                DoMeleeAttackIfReady();
+        }
+    };
+
+    CreatureAI* GetAI(Creature* creature) const override { return new npc_guard_didierAI(creature); }
+};
+
+class npc_caravan_mule : public CreatureScript
+{
+public:
+    npc_caravan_mule() : CreatureScript("npc_caravan_mule") { }
+
+    struct npc_caravan_muleAI : public ScriptedAI
+    {
+        npc_caravan_muleAI(Creature* creature) : ScriptedAI(creature) { }
+
+        void Reset() override { me->SetReactState(REACT_PASSIVE); }
+
+        void DamageTaken(Unit* attacker, uint32& /*damage*/, DamageEffectType /*damageType*/, SpellInfo const* /*spellInfo*/) override
+        {
+            if (attacker && me->HasReactState(REACT_PASSIVE))
+                me->SetReactState(REACT_AGGRESSIVE);
+        }
+
+        void JustDied(Unit* /*killer*/) override
+        {
+            if (Creature* didier = GetClosestCreatureWithEntry(me, NPC_GUARD_DIDIER, 65.0f))
+                didier->AI()->SetData(DATA_MULE_DIED, 1);
+        }
+
+        void UpdateAI(uint32 /*diff*/) override
+        {
+            if (me->GetVictim())
+                DoMeleeAttackIfReady();
+        }
+    };
+
+    CreatureAI* GetAI(Creature* creature) const override { return new npc_caravan_muleAI(creature); }
+};
+
 void AddSC_eastern_plaguelands()
 {
     RegisterSpellScript(spell_eastern_plaguelands_test_fetid_skull);
+    new npc_guard_didier();
+    new npc_caravan_mule();
 }
