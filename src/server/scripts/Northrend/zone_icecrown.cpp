@@ -1667,9 +1667,33 @@ struct npc_nergeld : public ScriptedAI
     }
 };
 
+// 56748 - Nergeld Roar
+// Never knock back the vehicle itself or its rider; the client controls vehicle movement.
+class spell_icecrown_nergeld_roar : public SpellScript
+{
+    PrepareSpellScript(spell_icecrown_nergeld_roar);
+
+    void PreventVehicleKnockback(SpellEffIndex effIndex)
+    {
+        Unit* caster = GetCaster();
+        Unit* target = GetHitUnit();
+        if (!caster || !target || caster->GetEntry() != 30403)
+            return;
+
+        if (target == caster || target->GetVehicleBase() == caster)
+            PreventHitDefaultEffect(effIndex);
+    }
+
+    void Register() override
+    {
+        OnEffectHitTarget += SpellEffectFn(spell_icecrown_nergeld_roar::PreventVehicleKnockback, EFFECT_0, SPELL_EFFECT_KNOCK_BACK);
+    }
+};
+
 void AddSC_icecrown()
 {
     RegisterCreatureAI(npc_nergeld);
+    RegisterSpellScript(spell_icecrown_nergeld_roar);
     RegisterCreatureAI(npc_argent_valiant);
     RegisterCreatureAI(npc_guardian_pavilion);
     RegisterCreatureAI(npc_tournament_training_dummy);
