@@ -6,19 +6,19 @@ SET @MULE_BASE := (SELECT COALESCE(MAX(guid),0)+1 FROM creature);
 
 -- Supply mules: insert only a missing spawn at each original position.
 INSERT INTO creature (guid,id,map,zoneId,areaId,spawnMask,phaseMask,modelid,equipment_id,position_x,position_y,position_z,orientation,spawntimesecs,wander_distance,currentwaypoint,curhealth,curmana,MovementType,npcflag,unit_flags,dynamicflags,ScriptName,StringId,VerifiedBuild)
-SELECT @MULE_BASE+0,16232,0,0,0,1,1,0,0,2305.88,-5290.34,82.3359,1.8326,14400,0,0,0,0,0,0,0,0,'','',12340
+SELECT @MULE_BASE+0,16232,0,0,0,1,1,0,0,2305.88,-5290.34,82.3359,1.8326,14400,0,0,1,0,0,0,0,0,'',NULL,12340
 WHERE @DIDIER IS NOT NULL AND NOT EXISTS (SELECT 1 FROM creature WHERE id=16232 AND map=0 AND POW(position_x-(2305.88),2)+POW(position_y-(-5290.34),2)<2.25);
 INSERT INTO creature (guid,id,map,zoneId,areaId,spawnMask,phaseMask,modelid,equipment_id,position_x,position_y,position_z,orientation,spawntimesecs,wander_distance,currentwaypoint,curhealth,curmana,MovementType,npcflag,unit_flags,dynamicflags,ScriptName,StringId,VerifiedBuild)
-SELECT @MULE_BASE+1,16232,0,0,0,1,1,0,0,2308.86,-5290.45,82.1197,1.79769,14400,0,0,0,0,0,0,0,0,'','',12340
+SELECT @MULE_BASE+1,16232,0,0,0,1,1,0,0,2308.86,-5290.45,82.1197,1.79769,14400,0,0,1,0,0,0,0,0,'',NULL,12340
 WHERE @DIDIER IS NOT NULL AND NOT EXISTS (SELECT 1 FROM creature WHERE id=16232 AND map=0 AND POW(position_x-(2308.86),2)+POW(position_y-(-5290.45),2)<2.25);
 INSERT INTO creature (guid,id,map,zoneId,areaId,spawnMask,phaseMask,modelid,equipment_id,position_x,position_y,position_z,orientation,spawntimesecs,wander_distance,currentwaypoint,curhealth,curmana,MovementType,npcflag,unit_flags,dynamicflags,ScriptName,StringId,VerifiedBuild)
-SELECT @MULE_BASE+2,16232,0,0,0,1,1,0,0,2306.39,-5294.27,82.0796,1.81514,14400,0,0,0,0,0,0,0,0,'','',12340
+SELECT @MULE_BASE+2,16232,0,0,0,1,1,0,0,2306.39,-5294.27,82.0796,1.81514,14400,0,0,1,0,0,0,0,0,'',NULL,12340
 WHERE @DIDIER IS NOT NULL AND NOT EXISTS (SELECT 1 FROM creature WHERE id=16232 AND map=0 AND POW(position_x-(2306.39),2)+POW(position_y-(-5294.27),2)<2.25);
 INSERT INTO creature (guid,id,map,zoneId,areaId,spawnMask,phaseMask,modelid,equipment_id,position_x,position_y,position_z,orientation,spawntimesecs,wander_distance,currentwaypoint,curhealth,curmana,MovementType,npcflag,unit_flags,dynamicflags,ScriptName,StringId,VerifiedBuild)
-SELECT @MULE_BASE+3,16232,0,0,0,1,1,0,0,2309.44,-5294.44,82.0796,1.72788,14400,0,0,0,0,0,0,0,0,'','',12340
+SELECT @MULE_BASE+3,16232,0,0,0,1,1,0,0,2309.44,-5294.44,82.0796,1.72788,14400,0,0,1,0,0,0,0,0,'',NULL,12340
 WHERE @DIDIER IS NOT NULL AND NOT EXISTS (SELECT 1 FROM creature WHERE id=16232 AND map=0 AND POW(position_x-(2309.44),2)+POW(position_y-(-5294.44),2)<2.25);
 INSERT INTO creature (guid,id,map,zoneId,areaId,spawnMask,phaseMask,modelid,equipment_id,position_x,position_y,position_z,orientation,spawntimesecs,wander_distance,currentwaypoint,curhealth,curmana,MovementType,npcflag,unit_flags,dynamicflags,ScriptName,StringId,VerifiedBuild)
-SELECT @MULE_BASE+4,16232,0,0,0,1,1,0,0,2308.2,-5297.16,82.0796,1.78024,14400,0,0,0,0,0,0,0,0,'','',12340
+SELECT @MULE_BASE+4,16232,0,0,0,1,1,0,0,2308.2,-5297.16,82.0796,1.78024,14400,0,0,1,0,0,0,0,0,'',NULL,12340
 WHERE @DIDIER IS NOT NULL AND NOT EXISTS (SELECT 1 FROM creature WHERE id=16232 AND map=0 AND POW(position_x-(2308.2),2)+POW(position_y-(-5297.16),2)<2.25);
 
 -- Select one actual mule at each of the five original formation positions.
