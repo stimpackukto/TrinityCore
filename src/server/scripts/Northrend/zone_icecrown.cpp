@@ -1568,6 +1568,10 @@ struct npc_nergeld : public ScriptedAI
 {
     npc_nergeld(Creature* creature) : ScriptedAI(creature) { }
 
+    // Retain this encounter AI while the player controls the vehicle.
+    // The default AI switches on charm and would discard the timed wave events.
+    void OnCharmed(bool /*isNew*/) override { }
+
     EventMap _nergeldEvents;
     ObjectGuid _passengerGuid;
     bool _encounterStarted = false;
