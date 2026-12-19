@@ -1852,30 +1852,26 @@ class spell_shadowmoon_fel_reaver_destroy_infernals : public SpellScript
         if (!controller || controller->GetQuestStatus(QUEST_THE_FEL_AND_THE_FURIOUS) != QUEST_STATUS_INCOMPLETE)
             return;
 
-        std::list<Creature*> infernals;
-        sentinel->GetCreatureListWithEntryInGrid(infernals, 21316, 100.0f);
-        TC_LOG_WARN("scripts", "Quest10612 infernal candidates={} within 100 yards", infernals.size());
+        // The infernals placed at Invasion Point: Cataclysm are gameobjects
+        // (184979), not creatures (21316). Destroy the visible gameobjects
+        // and award the quest's required kill credit (21959).
+        std::list<GameObject*> infernals;
+        sentinel->GetGameObjectListWithEntryInGrid(infernals, 184979, 100.0f);
+        TC_LOG_WARN("scripts", "Quest10612 infernal gameobject candidates={} within 100 yards", infernals.size());
 
-        // The original spell fires a maximum of ten rockets.
         uint32 destroyedCount = 0;
-        for (Creature* infernal : infernals)
+        for (GameObject* infernal : infernals)
         {
-            if (!infernal->IsAlive() || !sentinel->IsWithinDistInMap(infernal, 100.0f))
+            if (!infernal->isSpawned() || !sentinel->IsWithinDistInMap(infernal, 100.0f))
                 continue;
 
-            // 38055 has only a script effect; without damage the infernal
-            // remains alive even though quest credit was awarded.
-            // Apply an actual lethal hit from the controlled sentinel first.
-            // Do not grant credit or respawn the NPC if it survived the hit.
-            Unit::DealDamage(sentinel, infernal, infernal->GetHealth(), nullptr,
-                DIRECT_DAMAGE, SPELL_SCHOOL_MASK_NORMAL, nullptr, false);
-            TC_LOG_WARN("scripts", "Quest10612 damage result targetGUID={} remainingHP={} alive={}",
-                infernal->GetGUID().ToString(), infernal->GetHealth(), infernal->IsAlive());
-            if (infernal->IsAlive())
-                continue;
+            TC_LOG_WARN("scripts", "Quest10612 destroying GO=184979 guid={}",
+                infernal->GetGUID().ToString());
 
+            // The original ability launches up to ten rockets per cast.
+            // GO objects have no creature health to damage.
+            infernal->DespawnOrUnsummon(0ms, 120s);
             controller->KilledMonsterCredit(21959);
-            infernal->DespawnOrUnsummon(0ms, 30s);
 
             if (++destroyedCount >= 10)
                 break;
