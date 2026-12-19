@@ -170,7 +170,7 @@ public:
                 me->GetMotionMaster()->MoveIdle();
                 me->RemoveAurasDueToSpell(SPELL_MARK_OF_DIDIER);
                 me->SetNpcFlag(UNIT_NPC_FLAG_QUESTGIVER);
-                _events.ScheduleEvent(EVENT_SUMMON_CHAMBERS, 10min);
+                _events.ScheduleEvent(EVENT_SUMMON_CHAMBERS, 1ms);
             }
         }
 
