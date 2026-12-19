@@ -1599,7 +1599,8 @@ struct npc_nergeld : public ScriptedAI
             _passengerGuid = passenger->GetGUID();
             _nergeldEvents.Reset();
             Talk(0);
-            me->SetReactState(REACT_AGGRESSIVE);
+            // Player controls this vehicle: do not let NPC aggro initiate AI chase movement.
+            me->SetReactState(REACT_PASSIVE);
 
             // Only remove the spawn animation after the rider is actually seated.
             _nergeldEvents.ScheduleEvent(EVENT_NERGELD_UNFREEZE, 2s);
@@ -1660,7 +1661,8 @@ struct npc_nergeld : public ScriptedAI
             }
         }
 
-        if (UpdateVictim())
+        // Never issue AI chase/idle movement while a player is driving Nergeld.
+        if (!_encounterStarted && UpdateVictim())
             DoMeleeAttackIfReady();
     }
 };
