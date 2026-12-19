@@ -1816,9 +1816,51 @@ public:
     }
 };
 
+// Quest 10612 - Destroy Deathforged Infernal (38055).
+// The spell has a script effect without a core handler in 3.3.5; award actual
+// quest credit only for Deathforged Infernals destroyed by a possessed sentinel.
+class spell_shadowmoon_fel_reaver_destroy_infernals : public SpellScript
+{
+    PrepareSpellScript(spell_shadowmoon_fel_reaver_destroy_infernals);
+
+    void HandleDestroyInfernals()
+    {
+        Creature* sentinel = GetCaster() ? GetCaster()->ToCreature() : nullptr;
+        if (!sentinel || sentinel->GetEntry() != NPC_FEL_REAVER_SENTINEL)
+            return;
+
+        Player* controller = sentinel->GetCharmer() ? sentinel->GetCharmer()->ToPlayer() : nullptr;
+        if (!controller || controller->GetQuestStatus(QUEST_THE_FEL_AND_THE_FURIOUS) != QUEST_STATUS_INCOMPLETE)
+            return;
+
+        std::list<Creature*> infernals;
+        sentinel->GetCreatureListWithEntryInGrid(infernals, 21316, 100.0f);
+
+        // The original spell fires a maximum of ten rockets.
+        uint32 destroyedCount = 0;
+        for (Creature* infernal : infernals)
+        {
+            if (!infernal->IsAlive() || !sentinel->IsWithinDistInMap(infernal, 100.0f))
+                continue;
+
+            controller->KilledMonsterCredit(21959);
+            infernal->DespawnOrUnsummon(0ms, 30s);
+
+            if (++destroyedCount >= 10)
+                break;
+        }
+    }
+
+    void Register() override
+    {
+        AfterCast += SpellCastFn(spell_shadowmoon_fel_reaver_destroy_infernals::HandleDestroyInfernals);
+    }
+};
+
 void AddSC_shadowmoon_valley()
 {
     new go_fel_reaver_control_console();
+    RegisterSpellScript(spell_shadowmoon_fel_reaver_destroy_infernals);
     new npc_invis_infernal_caster();
     new npc_infernal_attacker();
     new npc_mature_netherwing_drake();
