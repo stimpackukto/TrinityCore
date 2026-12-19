@@ -6226,6 +6226,10 @@ void Player::SetSkill(uint32 id, uint16 step, uint16 newVal, uint16 maxVal)
             if (std::vector<SkillLineAbilityEntry const*> const* skillLineAbilities = GetSkillLineAbilitiesBySkill(id))
                 for (SkillLineAbilityEntry const* skillLineAbility : *skillLineAbilities)
                     RemoveSpell(sSpellMgr->GetFirstSpellInChain(skillLineAbility->Spell));
+
+            // Northern Cloth Scavenging is a quest reward and must not survive unlearning tailoring.
+            if (id == SKILL_TAILORING)
+                RemoveSpell(59390);
         }
     }
     else if (newVal)                                        //add
@@ -23506,6 +23510,10 @@ void Player::LearnQuestRewardedSpells(Quest const* quest)
     if (!spell_id)
         return;
 
+    // Northern Cloth Scavenging can only be restored while tailoring is known.
+    if (spell_id == 59423 && !HasSkill(SKILL_TAILORING))
+        return;
+
     // if RewSpellCast = -1 we remove aura do to SrcSpell from player.
     if (spell_id == -1 && src_spell_id)
     {
@@ -23558,6 +23566,10 @@ void Player::LearnQuestRewardedSpells()
 
         LearnQuestRewardedSpells(quest);
     }
+
+    // Clean up older characters that retained the passive after abandoning tailoring.
+    if (!HasSkill(SKILL_TAILORING))
+        RemoveSpell(59390);
 }
 
 void Player::LearnSkillRewardedSpells(uint32 skillId, uint32 skillValue)
