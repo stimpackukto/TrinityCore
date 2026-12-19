@@ -47,6 +47,39 @@
 #include <G3D/CoordinateFrame.h>
 #include <G3D/Quat.h>
 
+// Quest 2681 - The Stones That Bind Us.
+// The four stones must only glow/be usable while their matching servant is
+// weakened by Spirit Shock within the original shatter spell's 10-yard range.
+namespace
+{
+    uint32 GetBindingStoneServant(uint32 stoneEntry)
+    {
+        switch (stoneEntry)
+        {
+            case 141812: return 7668; // Razelikh
+            case 141857: return 7669; // Grol
+            case 141858: return 7670; // Allistarj
+            case 141859: return 7671; // Sevine
+            default: return 0;
+        }
+    }
+
+    bool CanUseBindingStone(GameObject const* stone, Player const* player)
+    {
+        if (!player || player->GetQuestStatus(2681) != QUEST_STATUS_INCOMPLETE)
+            return false;
+
+        uint32 servantEntry = GetBindingStoneServant(stone->GetEntry());
+        if (!servantEntry)
+            return false;
+
+        // The quest's existing SmartAI applies Spirit Shock at 5% HP.
+        // Merely being low on HP or stunned by an unrelated spell is not enough.
+        Creature* servant = stone->FindNearestCreature(servantEntry, 10.0f, true);
+        return servant && servant->HasAura(10794);
+    }
+}
+
 void GameObjectTemplate::InitializeQueryData()
 {
     for (uint8 loc = LOCALE_enUS; loc < TOTAL_LOCALES; ++loc)
@@ -454,6 +487,18 @@ bool GameObject::Create(ObjectGuid::LowType guidlow, uint32 name_id, Map* map, u
 void GameObject::Update(uint32 diff)
 {
     WorldObject::Update(diff);
+
+    // Refresh the quest-specific sparkle when its servant is weakened or recovers.
+    if (GetBindingStoneServant(GetEntry()))
+    {
+        if (_bindingStoneRefreshTimer <= diff)
+        {
+            _bindingStoneRefreshTimer = 1000;
+            ForceValuesUpdateAtIndex(GAMEOBJECT_DYNAMIC);
+        }
+        else
+            _bindingStoneRefreshTimer -= diff;
+    }
 
     if (AI())
         AI()->UpdateAI(diff);
@@ -1382,6 +1427,9 @@ void GameObject::Respawn()
 
 bool GameObject::ActivateToQuest(Player const* target) const
 {
+    if (GetBindingStoneServant(GetEntry()))
+        return CanUseBindingStone(this, target);
+
     if (target->HasQuestForGO(GetEntry()))
         return true;
 
@@ -1613,6 +1661,11 @@ void GameObject::SwitchDoorOrButton(bool activate, bool alternative /* = false *
 
 void GameObject::Use(Unit* user)
 {
+    // Quest 2681: refuse interaction unless this specific stone's servant
+    // is nearby and under Spirit Shock. Do not affect any other gameobject.
+    if (GetBindingStoneServant(GetEntry()) && (!user || !CanUseBindingStone(this, user->ToPlayer())))
+        return;
+
     // by default spell caster is user
     Unit* spellCaster = user;
     uint32 spellId = 0;
