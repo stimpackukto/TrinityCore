@@ -42,6 +42,8 @@ EndContentData */
 #include "MotionMaster.h"
 #include "ObjectAccessor.h"
 #include "Player.h"
+#include "WorldSession.h"
+#include <list>
 #include "ScriptedEscortAI.h"
 #include "ScriptedGossip.h"
 #include "SpellInfo.h"
@@ -1734,8 +1736,77 @@ public:
     explicit spell_shadowmoon_arcano_scorp_control(uint32 triggeredSpellId) : _triggeredSpellId(triggeredSpellId) { }
 };
 
+/*#####
+# Quest 10612: The Fel and the Furious - Fel Reaver Control Consoles
+#####*/
+
+enum FelReaverConsole
+{
+    QUEST_THE_FEL_AND_THE_FURIOUS = 10612,
+    NPC_FEL_REAVER_SENTINEL = 21949,
+    SPELL_FEL_REAVER_CONTROLLER = 38128
+};
+
+class go_fel_reaver_control_console : public GameObjectScript
+{
+public:
+    go_fel_reaver_control_console() : GameObjectScript("go_fel_reaver_control_console") { }
+
+    struct go_fel_reaver_control_consoleAI : public GameObjectAI
+    {
+        go_fel_reaver_control_consoleAI(GameObject* go) : GameObjectAI(go) { }
+
+        bool OnGossipHello(Player* player) override
+        {
+            if (!player || player->GetQuestStatus(QUEST_THE_FEL_AND_THE_FURIOUS) != QUEST_STATUS_INCOMPLETE)
+                return true;
+
+            // The original control spell possesses an existing sentinel for five minutes.
+            // Select an available sentinel rather than trying to control one already in use.
+            std::list<Creature*> sentinels;
+            me->GetCreatureListWithEntryInGrid(sentinels, NPC_FEL_REAVER_SENTINEL, 500.0f);
+
+            Creature* nearest = nullptr;
+            float nearestDistance = 500.0f;
+            for (Creature* sentinel : sentinels)
+            {
+                if (!sentinel->IsAlive() || sentinel->GetCharmer())
+                    continue;
+
+                float distance = me->GetDistance(sentinel);
+                if (distance < nearestDistance)
+                {
+                    nearest = sentinel;
+                    nearestDistance = distance;
+                }
+            }
+
+            if (!nearest)
+            {
+                player->GetSession()->SendNotification("조종 가능한 지옥절단기 파수병이 주변에 없습니다.");
+                return true;
+            }
+
+            if (player->GetCharm())
+            {
+                player->GetSession()->SendNotification("다른 대상을 조종 중에는 지옥절단기를 조종할 수 없습니다.");
+                return true;
+            }
+
+            player->CastSpell(nearest, SPELL_FEL_REAVER_CONTROLLER, false);
+            return true;
+        }
+    };
+
+    GameObjectAI* GetAI(GameObject* go) const override
+    {
+        return new go_fel_reaver_control_consoleAI(go);
+    }
+};
+
 void AddSC_shadowmoon_valley()
 {
+    new go_fel_reaver_control_console();
     new npc_invis_infernal_caster();
     new npc_infernal_attacker();
     new npc_mature_netherwing_drake();
