@@ -2,6 +2,11 @@
 -- Paths transcribed from VMaNGOS 20240201070527_world.sql (53 / 19 points).
 -- All GUIDs are resolved in the target world DB; no VMaNGOS fixed GUIDs are used.
 SET @DIDIER := (SELECT guid FROM creature WHERE id=16226 AND map=0 ORDER BY POW(position_x-2305.295166,2)+POW(position_y+5286.123535,2) LIMIT 1);
+SET @DIDIER_NEW := (SELECT COALESCE(MAX(guid),0)+1 FROM creature);
+INSERT INTO creature (guid,id,map,zoneId,areaId,spawnMask,phaseMask,modelid,equipment_id,position_x,position_y,position_z,orientation,spawntimesecs,wander_distance,currentwaypoint,curhealth,curmana,MovementType,npcflag,unit_flags,dynamicflags,ScriptName,StringId,VerifiedBuild)
+SELECT @DIDIER_NEW,16226,0,0,0,1,1,0,0,2305.295166,-5286.123535,82.061813,1.22173,14400,0,0,1,0,2,0,0,0,'',NULL,12340
+FROM DUAL WHERE @DIDIER IS NULL;
+SET @DIDIER := COALESCE(@DIDIER,@DIDIER_NEW);
 SET @MULE_BASE := (SELECT COALESCE(MAX(guid),0)+1 FROM creature);
 
 -- Supply mules: insert only a missing spawn at each original position.
