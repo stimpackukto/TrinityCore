@@ -39,6 +39,7 @@ EndContentData */
 #include "GameObject.h"
 #include "GameObjectAI.h"
 #include "Group.h"
+#include "Log.h"
 #include "MotionMaster.h"
 #include "ObjectAccessor.h"
 #include "Player.h"
@@ -1825,16 +1826,35 @@ class spell_shadowmoon_fel_reaver_destroy_infernals : public SpellScript
 
     void HandleDestroyInfernals()
     {
-        Creature* sentinel = GetCaster() ? GetCaster()->ToCreature() : nullptr;
-        if (!sentinel || sentinel->GetEntry() != NPC_FEL_REAVER_SENTINEL)
-            return;
+        Unit* caster = GetCaster();
+        Unit* originalCaster = GetOriginalCaster();
+        Creature* sentinel = caster ? caster->ToCreature() : nullptr;
 
-        Player* controller = sentinel->GetCharmer() ? sentinel->GetCharmer()->ToPlayer() : nullptr;
+        TC_LOG_WARN("scripts", "Quest10612 spell=38055 AfterCast casterEntry={} casterGUID={} originalEntry={} originalGUID={}",
+            caster ? caster->GetEntry() : 0,
+            caster ? caster->GetGUID().ToString() : "none",
+            originalCaster ? originalCaster->GetEntry() : 0,
+            originalCaster ? originalCaster->GetGUID().ToString() : "none");
+
+        if (!sentinel || sentinel->GetEntry() != NPC_FEL_REAVER_SENTINEL)
+        {
+            TC_LOG_WARN("scripts", "Quest10612 abort: spell caster is not Fel Reaver Sentinel (21949).");
+            return;
+        }
+
+        Unit* charmer = sentinel->GetCharmer();
+        Player* controller = charmer ? charmer->ToPlayer() : nullptr;
+        TC_LOG_WARN("scripts", "Quest10612 sentinelGUID={} charmerEntry={} charmerGUID={} questIncomplete={}",
+            sentinel->GetGUID().ToString(), charmer ? charmer->GetEntry() : 0,
+            charmer ? charmer->GetGUID().ToString() : "none",
+            controller && controller->GetQuestStatus(QUEST_THE_FEL_AND_THE_FURIOUS) == QUEST_STATUS_INCOMPLETE);
+
         if (!controller || controller->GetQuestStatus(QUEST_THE_FEL_AND_THE_FURIOUS) != QUEST_STATUS_INCOMPLETE)
             return;
 
         std::list<Creature*> infernals;
         sentinel->GetCreatureListWithEntryInGrid(infernals, 21316, 100.0f);
+        TC_LOG_WARN("scripts", "Quest10612 infernal candidates={} within 100 yards", infernals.size());
 
         // The original spell fires a maximum of ten rockets.
         uint32 destroyedCount = 0;
@@ -1849,6 +1869,8 @@ class spell_shadowmoon_fel_reaver_destroy_infernals : public SpellScript
             // Do not grant credit or respawn the NPC if it survived the hit.
             Unit::DealDamage(sentinel, infernal, infernal->GetHealth(), nullptr,
                 DIRECT_DAMAGE, SPELL_SCHOOL_MASK_NORMAL, nullptr, false);
+            TC_LOG_WARN("scripts", "Quest10612 damage result targetGUID={} remainingHP={} alive={}",
+                infernal->GetGUID().ToString(), infernal->GetHealth(), infernal->IsAlive());
             if (infernal->IsAlive())
                 continue;
 
@@ -1858,6 +1880,8 @@ class spell_shadowmoon_fel_reaver_destroy_infernals : public SpellScript
             if (++destroyedCount >= 10)
                 break;
         }
+
+        TC_LOG_WARN("scripts", "Quest10612 completed spell handling: credited={}", destroyedCount);
     }
 
     void Register() override
