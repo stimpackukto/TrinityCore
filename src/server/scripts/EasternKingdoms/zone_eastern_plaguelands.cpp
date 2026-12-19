@@ -89,6 +89,7 @@ public:
             _failed = false;
             me->SetReactState(REACT_PASSIVE);
             me->RemoveNpcFlag(UNIT_NPC_FLAG_QUESTGIVER);
+            me->GetMotionMaster()->MovePath(91650010, false);
         }
 
         void StopCaravan(bool despawnLeader)
