@@ -127,8 +127,20 @@ public:
 
         void DamageTaken(Unit* attacker, uint32& /*damage*/, DamageEffectType /*damageType*/, SpellInfo const* /*spellInfo*/) override
         {
-            if (attacker && me->HasReactState(REACT_PASSIVE))
+            if (!attacker || _finished || _failed)
+                return;
+
+            if (me->HasReactState(REACT_PASSIVE))
                 me->SetReactState(REACT_AGGRESSIVE);
+
+            if (!me->IsEngaged())
+                AttackStart(attacker);
+        }
+
+        void MoveInLineOfSight(Unit* who) override
+        {
+            if (who && me->IsWithinDistInMap(who, 25.0f))
+                ScriptedAI::MoveInLineOfSight(who);
         }
 
         void WaypointReached(uint32 waypointId, uint32 /*pathId*/) override
@@ -191,8 +203,20 @@ public:
 
         void DamageTaken(Unit* attacker, uint32& /*damage*/, DamageEffectType /*damageType*/, SpellInfo const* /*spellInfo*/) override
         {
-            if (attacker && me->HasReactState(REACT_PASSIVE))
+            if (!attacker)
+                return;
+
+            if (me->HasReactState(REACT_PASSIVE))
                 me->SetReactState(REACT_AGGRESSIVE);
+
+            if (!me->IsEngaged())
+                AttackStart(attacker);
+        }
+
+        void MoveInLineOfSight(Unit* who) override
+        {
+            if (who && me->IsWithinDistInMap(who, 25.0f))
+                ScriptedAI::MoveInLineOfSight(who);
         }
 
         void JustDied(Unit* /*killer*/) override
