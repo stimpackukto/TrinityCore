@@ -1758,8 +1758,17 @@ public:
 
         bool OnGossipHello(Player* player) override
         {
-            if (!player || player->GetQuestStatus(QUEST_THE_FEL_AND_THE_FURIOUS) != QUEST_STATUS_INCOMPLETE)
+            if (!player)
                 return true;
+
+            // A missing notification means this GameObject AI is not bound/loaded.
+            player->GetSession()->SendNotification("지옥절단기 조종기: 작동 요청을 받았습니다.");
+
+            if (player->GetQuestStatus(QUEST_THE_FEL_AND_THE_FURIOUS) != QUEST_STATUS_INCOMPLETE)
+            {
+                player->GetSession()->SendNotification("지옥절단기와 격노 퀘스트를 진행 중이어야 합니다.");
+                return true;
+            }
 
             // The original control spell possesses an existing sentinel for five minutes.
             // Select an available sentinel rather than trying to control one already in use.
@@ -1787,12 +1796,15 @@ public:
                 return true;
             }
 
-            if (player->GetFirstControlled())
+            // Pets and guardians may be present in GetFirstControlled(); only an
+            // actual existing charm should prevent the console's possession spell.
+            if (player->GetGUID() != nearest->GetGUID() && nearest->GetCharmer())
             {
-                player->GetSession()->SendNotification("다른 대상을 조종 중에는 지옥절단기를 조종할 수 없습니다.");
+                player->GetSession()->SendNotification("선택한 지옥절단기는 이미 조종 중입니다.");
                 return true;
             }
 
+            player->GetSession()->SendNotification("지옥절단기 조종 주문을 시전합니다.");
             player->CastSpell(nearest, SPELL_FEL_REAVER_CONTROLLER, false);
             return true;
         }
