@@ -1787,7 +1787,7 @@ public:
                 return true;
             }
 
-            if (player->GetCharm())
+            if (player->GetFirstControlled())
             {
                 player->GetSession()->SendNotification("다른 대상을 조종 중에는 지옥절단기를 조종할 수 없습니다.");
                 return true;
