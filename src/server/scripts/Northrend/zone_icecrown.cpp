@@ -2019,6 +2019,18 @@ struct npc_icecrown_horde_infra_green_bomber : public NullCreatureAI
                 }
     }
 
+    void EnsureCombatPhase(Player* owner)
+    {
+        if (!_phaseState || !_phaseState->Active)
+        {
+            _phaseState = std::make_shared<HordeBomberPhaseState>();
+            owner->m_Events.AddEventAtOffset(new HordeBomberPhaseEvent(owner, me->GetGUID(), _phaseState), 1s);
+        }
+
+        // Resurrection, zone phasing and cancelled player events must not leave a live sortie in phase 1.
+        _phaseState->Apply(owner, me);
+    }
+
     void TryBoard()
     {
         Player* owner = GetOwnerPlayer();
@@ -2032,11 +2044,9 @@ struct npc_icecrown_horde_infra_green_bomber : public NullCreatureAI
         if (IsOwnerAboard(owner))
         {
             _started = true;
-            _phaseState = std::make_shared<HordeBomberPhaseState>();
-            _phaseState->Apply(owner, me);
-            owner->m_Events.AddEventAtOffset(new HordeBomberPhaseEvent(owner, me->GetGUID(), _phaseState), 1s);
             owner->RemoveAurasDueToSpell(SPELL_HORDE_BOMBER_WAITING);
             owner->CastSpell(owner, SPELL_HORDE_BOMBER_FLIGHT_ORDERS, true);
+            EnsureCombatPhase(owner);
             // Reassert the flight flags after the asynchronous seat installation.
             me->SetDisableGravity(true);
             me->SetCanFly(true);
@@ -2066,8 +2076,18 @@ struct npc_icecrown_horde_infra_green_bomber : public NullCreatureAI
 
     void CheckRider()
     {
-        if (IsOwnerAboard(GetOwnerPlayer()))
+        Player* owner = GetOwnerPlayer();
+        if (!owner || !owner->IsAlive() || !owner->IsInMap(me))
+        {
+            FinishFlight();
+            return;
+        }
+
+        if (IsOwnerAboard(owner))
+        {
             _missingRiderChecks = 0;
+            EnsureCombatPhase(owner);
+        }
         else if (++_missingRiderChecks >= 3)
         {
             FinishFlight();
