@@ -21,6 +21,7 @@
 #include "MotionMaster.h"
 #include "ObjectAccessor.h"
 #include "ObjectMgr.h"
+#include "PassiveAI.h"
 #include "Player.h"
 #include "ScriptedCreature.h"
 #include "ScriptedGossip.h"
@@ -29,6 +30,7 @@
 #include "SpellScript.h"
 #include "TemporarySummon.h"
 #include "Vehicle.h"
+#include "WaypointManager.h"
 
 /*######
 ## npc_argent_valiant
@@ -1690,8 +1692,523 @@ class spell_icecrown_nergeld_roar : public SpellScript
     }
 };
 
+/*######
+## Horde Infra-green Bomber (13373, 13374, 13376, 13406)
+## Adapted from AzerothCore (GPL-2.0-or-later), zone_icecrown.cpp:
+## https://github.com/azerothcore/azerothcore-wotlk/blob/3cc54445b02aca42bcae0478f572e47406bc5d33/src/server/scripts/Northrend/zone_icecrown.cpp
+## TrinityCore uses waypoint_data and WaypointPathEnded, not SMART_WAYPOINT_MGR.
+######*/
+
+namespace
+{
+enum HordeInfraGreenBomber
+{
+    NPC_HORDE_BOMBER_SHORT = 31838,
+    NPC_HORDE_BOMBER_LONG = 32513,
+
+    QUEST_FRINGE_SCIENCE_BENEFITS = 13373,
+    QUEST_AMPED_FOR_REVOLT = 13374,
+    QUEST_TOTAL_OHMAGE = 13376,
+    QUEST_RIDING_THE_WAVELENGTH = 13406,
+
+    SPELL_HORDE_BOMBER_WAITING = 59779,
+    SPELL_HORDE_BOMBER_SUMMON_SHORT = 59780,
+    SPELL_HORDE_BOMBER_SUMMON_LONG = 61152,
+    SPELL_HORDE_BOMBER_FLIGHT_ORDERS = 61281,
+    SPELL_HORDE_BOMBER_ENGINEERING = 59193,
+    SPELL_HORDE_BOMBER_BAY = 59194,
+    SPELL_HORDE_BOMBER_TURRET = 59196,
+    SPELL_HORDE_BOMBER_SHIELD = 59288,
+    SPELL_HORDE_BOMBER_BURNING = 61171,
+    SPELL_HORDE_BOMBER_FIRE = 51195,
+    SPELL_HORDE_BOMBER_EXTINGUISH = 61172,
+    SPELL_HORDE_BOMBER_PARACHUTE = 45472,
+
+    HORDE_BOMBER_SEAT_BAY = 0,
+    HORDE_BOMBER_SEAT_TURRET = 1,
+    HORDE_BOMBER_SEAT_ENGINEERING = 2,
+
+    EVENT_HORDE_BOMBER_BOARD = 1,
+    EVENT_HORDE_BOMBER_CHECK_RIDER,
+    EVENT_HORDE_BOMBER_CHECK_DAMAGE,
+    EVENT_HORDE_BOMBER_END
+};
+
+Unit* GetHordeInfraGreenBomber(Unit* unit)
+{
+    if (!unit)
+        return nullptr;
+
+    if (unit->GetEntry() == NPC_HORDE_BOMBER_SHORT || unit->GetEntry() == NPC_HORDE_BOMBER_LONG)
+        return unit;
+
+    Unit* parent = unit->GetVehicleBase();
+    if (parent && (parent->GetEntry() == NPC_HORDE_BOMBER_SHORT || parent->GetEntry() == NPC_HORDE_BOMBER_LONG))
+        return parent;
+
+    return nullptr;
+}
+
+bool HasBomberQuest(Player const* player, uint32 questId)
+{
+    QuestStatus status = player->GetQuestStatus(questId);
+    return status == QUEST_STATUS_INCOMPLETE || status == QUEST_STATUS_COMPLETE;
+}
+}
+
+// 59779 - Waiting for Bomber. Keep the original gossip/quest checks in SmartAI,
+// but turn its periodic-dummy aura into exactly one player-owned summon.
+class spell_icecrown_horde_bomber_request : public AuraScript
+{
+    PrepareAuraScript(spell_icecrown_horde_bomber_request);
+
+    bool Validate(SpellInfo const* /*spellInfo*/) override
+    {
+        return ValidateSpellInfo({ SPELL_HORDE_BOMBER_SUMMON_SHORT, SPELL_HORDE_BOMBER_SUMMON_LONG });
+    }
+
+    void RequestBomber(AuraEffect const* /*aurEff*/, AuraEffectHandleModes /*mode*/)
+    {
+        Player* player = GetTarget()->ToPlayer();
+        if (!player || !player->IsAlive() || player->GetVehicle() || player->GetMapId() != 571)
+            return;
+
+        bool shortIncomplete = player->GetQuestStatus(QUEST_FRINGE_SCIENCE_BENEFITS) == QUEST_STATUS_INCOMPLETE
+            || player->GetQuestStatus(QUEST_RIDING_THE_WAVELENGTH) == QUEST_STATUS_INCOMPLETE;
+        bool longIncomplete = player->GetQuestStatus(QUEST_AMPED_FOR_REVOLT) == QUEST_STATUS_INCOMPLETE
+            || player->GetQuestStatus(QUEST_TOTAL_OHMAGE) == QUEST_STATUS_INCOMPLETE;
+        bool shortAccepted = HasBomberQuest(player, QUEST_FRINGE_SCIENCE_BENEFITS)
+            || HasBomberQuest(player, QUEST_RIDING_THE_WAVELENGTH);
+        bool longAccepted = HasBomberQuest(player, QUEST_AMPED_FOR_REVOLT)
+            || HasBomberQuest(player, QUEST_TOTAL_OHMAGE);
+
+        uint32 summonSpell = 0;
+        if (shortIncomplete)
+            summonSpell = SPELL_HORDE_BOMBER_SUMMON_SHORT;
+        else if (longIncomplete)
+            summonSpell = SPELL_HORDE_BOMBER_SUMMON_LONG;
+        else if (shortAccepted)
+            summonSpell = SPELL_HORDE_BOMBER_SUMMON_SHORT;
+        else if (longAccepted)
+            summonSpell = SPELL_HORDE_BOMBER_SUMMON_LONG;
+
+        if (!summonSpell)
+            return;
+
+        CloseGossipMenuFor(player);
+        player->CastSpell(player, summonSpell, true);
+    }
+
+    void Register() override
+    {
+        AfterEffectApply += AuraEffectApplyFn(spell_icecrown_horde_bomber_request::RequestBomber, EFFECT_0, SPELL_AURA_PERIODIC_DUMMY, AURA_EFFECT_HANDLE_REAL);
+    }
+};
+
+struct npc_icecrown_horde_infra_green_bomber : public NullCreatureAI
+{
+    explicit npc_icecrown_horde_infra_green_bomber(Creature* creature) : NullCreatureAI(creature)
+    {
+        me->SetReactState(REACT_PASSIVE);
+    }
+
+    Player* GetOwnerPlayer() const
+    {
+        if (TempSummon* summon = me->ToTempSummon())
+            if (Unit* owner = summon->GetSummonerUnit())
+                return owner->ToPlayer();
+
+        return nullptr;
+    }
+
+    bool IsOwnerAboard(Player* owner) const
+    {
+        return owner && GetHordeInfraGreenBomber(owner->GetVehicleBase()) == me;
+    }
+
+    void IsSummonedBy(WorldObject* summoner) override
+    {
+        Player* owner = summoner ? summoner->ToPlayer() : nullptr;
+        if (!owner || me->GetMapId() != 571 || !me->GetVehicleKit() || !sWaypointMgr->GetPath(me->GetEntry()))
+        {
+            _events.ScheduleEvent(EVENT_HORDE_BOMBER_END, 1ms);
+            return;
+        }
+
+        me->SetFaction(owner->GetFaction());
+        me->SetDisableGravity(true);
+        me->SetCanFly(true);
+        me->AddUnitMovementFlag(MOVEMENTFLAG_FLYING);
+        me->SetWalk(false);
+        me->SetSpeedRate(MOVE_FLIGHT, 1.2f);
+
+        // Wait for all nested seat vehicles to finish installing.
+        _events.ScheduleEvent(EVENT_HORDE_BOMBER_BOARD, 3s);
+    }
+
+    void FinishFlight()
+    {
+        if (_finished)
+            return;
+
+        _finished = true;
+        _events.Reset();
+
+        if (Player* owner = GetOwnerPlayer())
+        {
+            owner->RemoveAurasDueToSpell(SPELL_HORDE_BOMBER_WAITING);
+            if (IsOwnerAboard(owner))
+            {
+                owner->ExitVehicle();
+                if (owner->IsAlive() && !owner->HasAura(SPELL_HORDE_BOMBER_PARACHUTE))
+                    owner->CastSpell(owner, SPELL_HORDE_BOMBER_PARACHUTE, true);
+            }
+        }
+
+        me->DespawnOrUnsummon(1ms);
+    }
+
+    void JustDied(Unit* /*killer*/) override
+    {
+        FinishFlight();
+    }
+
+    void WaypointPathEnded(uint32 /*nodeId*/, uint32 pathId) override
+    {
+        if (_started && !_finished && pathId == me->GetEntry())
+            _events.ScheduleEvent(EVENT_HORDE_BOMBER_END, 1ms);
+    }
+
+    void DamageTaken(Unit* attacker, uint32& damage, DamageEffectType /*damageType*/, SpellInfo const* /*spellInfo*/) override
+    {
+        if (_started && !_finished && damage && attacker && attacker != me && me->HealthBelowPct(80) && urand(0, 1))
+            SpreadFire();
+    }
+
+    void SpreadFire()
+    {
+        Vehicle* kit = me->GetVehicleKit();
+        if (!kit)
+            return;
+
+        if (Unit* engineering = kit->GetPassenger(HORDE_BOMBER_SEAT_ENGINEERING))
+            if (!engineering->HasAura(SPELL_HORDE_BOMBER_BURNING))
+            {
+                me->TextEmote("Your vehicle is burning!", GetOwnerPlayer(), true);
+                engineering->AddAura(SPELL_HORDE_BOMBER_BURNING, engineering);
+            }
+
+        for (int8 seat = 3; seat <= 5; ++seat)
+            if (Unit* banner = kit->GetPassenger(seat))
+                if (!banner->HasAura(SPELL_HORDE_BOMBER_FIRE))
+                {
+                    banner->AddAura(SPELL_HORDE_BOMBER_FIRE, banner);
+                    break;
+                }
+    }
+
+    void TryBoard()
+    {
+        Player* owner = GetOwnerPlayer();
+        Vehicle* kit = me->GetVehicleKit();
+        if (!owner || !owner->IsAlive() || !owner->IsInMap(me) || !kit)
+        {
+            FinishFlight();
+            return;
+        }
+
+        if (IsOwnerAboard(owner))
+        {
+            _started = true;
+            owner->RemoveAurasDueToSpell(SPELL_HORDE_BOMBER_WAITING);
+            owner->CastSpell(owner, SPELL_HORDE_BOMBER_FLIGHT_ORDERS, true);
+            // Reassert the flight flags after the asynchronous seat installation.
+            me->SetDisableGravity(true);
+            me->SetCanFly(true);
+            me->AddUnitMovementFlag(MOVEMENTFLAG_FLYING);
+            me->SetWalk(false);
+            // The nested station, not the occupied parent vehicle, controls the player.
+            me->GetMotionMaster()->MovePath(me->GetEntry(), false);
+            _events.ScheduleEvent(EVENT_HORDE_BOMBER_CHECK_RIDER, 1s);
+            _events.ScheduleEvent(EVENT_HORDE_BOMBER_CHECK_DAMAGE, 4s);
+            _events.ScheduleEvent(EVENT_HORDE_BOMBER_END, 15min);
+            return;
+        }
+
+        // Never eject the player from any other vehicle or continue without a rider.
+        if (owner->GetVehicle() || ++_boardAttempts > 5)
+        {
+            FinishFlight();
+            return;
+        }
+
+        if (Unit* turret = kit->GetPassenger(HORDE_BOMBER_SEAT_TURRET))
+            turret->HandleSpellClick(owner, 0);
+
+        // Vehicle join is asynchronous in TrinityCore: confirm it before starting the path.
+        _events.ScheduleEvent(EVENT_HORDE_BOMBER_BOARD, 1s);
+    }
+
+    void CheckRider()
+    {
+        if (IsOwnerAboard(GetOwnerPlayer()))
+            _missingRiderChecks = 0;
+        else if (++_missingRiderChecks >= 3)
+        {
+            FinishFlight();
+            return;
+        }
+
+        if (Vehicle* kit = me->GetVehicleKit())
+        {
+            uint32 stacks = me->GetAuraCount(SPELL_HORDE_BOMBER_SHIELD);
+            for (int8 seat = HORDE_BOMBER_SEAT_BAY; seat <= HORDE_BOMBER_SEAT_ENGINEERING; ++seat)
+                if (Unit* station = kit->GetPassenger(seat))
+                {
+                    if (stacks)
+                    {
+                        if (station->GetAuraCount(SPELL_HORDE_BOMBER_SHIELD) != stacks)
+                            station->SetAuraStack(SPELL_HORDE_BOMBER_SHIELD, station, stacks);
+                    }
+                    else
+                        station->RemoveAurasDueToSpell(SPELL_HORDE_BOMBER_SHIELD);
+                }
+        }
+
+        _events.ScheduleEvent(EVENT_HORDE_BOMBER_CHECK_RIDER, 1s);
+    }
+
+    void CheckDamage()
+    {
+        uint32 fireCount = 0;
+        if (Vehicle* kit = me->GetVehicleKit())
+            for (int8 seat = 3; seat <= 5; ++seat)
+                if (Unit* banner = kit->GetPassenger(seat))
+                    if (banner->HasAura(SPELL_HORDE_BOMBER_FIRE))
+                        ++fireCount;
+
+        if (fireCount)
+            Unit::DealDamage(me, me, 3000 * fireCount, nullptr, DIRECT_DAMAGE, SPELL_SCHOOL_MASK_FIRE);
+        else
+            me->ModifyHealth(2000);
+
+        if (!_finished)
+            _events.ScheduleEvent(EVENT_HORDE_BOMBER_CHECK_DAMAGE, 4s);
+    }
+
+    void UpdateAI(uint32 diff) override
+    {
+        if (_finished)
+            return;
+
+        _events.Update(diff);
+        while (uint32 eventId = _events.ExecuteEvent())
+        {
+            switch (eventId)
+            {
+                case EVENT_HORDE_BOMBER_BOARD:
+                    TryBoard();
+                    break;
+                case EVENT_HORDE_BOMBER_CHECK_RIDER:
+                    CheckRider();
+                    break;
+                case EVENT_HORDE_BOMBER_CHECK_DAMAGE:
+                    CheckDamage();
+                    break;
+                case EVENT_HORDE_BOMBER_END:
+                    FinishFlight();
+                    break;
+                default:
+                    break;
+            }
+
+            if (_finished)
+                return;
+        }
+    }
+
+private:
+    EventMap _events;
+    uint8 _boardAttempts = 0;
+    uint8 _missingRiderChecks = 0;
+    bool _started = false;
+    bool _finished = false;
+};
+
+// 59193, 59194, 59196 - switch between the three nested station vehicles.
+class spell_icecrown_horde_bomber_station : public SpellScript
+{
+    PrepareSpellScript(spell_icecrown_horde_bomber_station);
+
+    void SwitchStation(SpellEffIndex effIndex)
+    {
+        Unit* caster = GetCaster();
+        Unit* bomber = GetHordeInfraGreenBomber(caster->GetVehicleBase());
+        if (!bomber)
+            return;
+
+        PreventHitDefaultEffect(effIndex);
+        Vehicle* kit = bomber->GetVehicleKit();
+        if (!kit || !caster->GetVehicleKit())
+            return;
+
+        Unit* rider = caster->GetVehicleKit()->GetPassenger(0);
+        if (!rider || !rider->ToPlayer())
+            return;
+
+        int8 seat = HORDE_BOMBER_SEAT_BAY;
+        if (GetSpellInfo()->Id == SPELL_HORDE_BOMBER_ENGINEERING)
+            seat = HORDE_BOMBER_SEAT_ENGINEERING;
+        else if (GetSpellInfo()->Id == SPELL_HORDE_BOMBER_TURRET)
+            seat = HORDE_BOMBER_SEAT_TURRET;
+
+        if (Unit* station = kit->GetPassenger(seat))
+            if (station != caster && station->GetVehicleKit() && !station->GetVehicleKit()->GetPassenger(0))
+                station->HandleSpellClick(rider, 0);
+    }
+
+    void Register() override
+    {
+        OnEffectHitTarget += SpellEffectFn(spell_icecrown_horde_bomber_station::SwitchStation, EFFECT_0, SPELL_EFFECT_DUMMY);
+    }
+};
+
+// 59061 - charge the parent bomber shield.
+class spell_icecrown_horde_bomber_charge_shield : public SpellScript
+{
+    PrepareSpellScript(spell_icecrown_horde_bomber_charge_shield);
+
+    bool Validate(SpellInfo const* /*spellInfo*/) override
+    {
+        return ValidateSpellInfo({ SPELL_HORDE_BOMBER_SHIELD });
+    }
+
+    void ChargeShield(SpellEffIndex effIndex)
+    {
+        Unit* bomber = GetHordeInfraGreenBomber(GetCaster()->GetVehicleBase());
+        if (!bomber)
+            return;
+
+        PreventHitDefaultEffect(effIndex);
+        bomber->CastSpell(bomber, SPELL_HORDE_BOMBER_SHIELD, true);
+        if (Aura* aura = bomber->GetAura(SPELL_HORDE_BOMBER_SHIELD))
+            if (GetEffectValue() > 1)
+                aura->ModStackAmount(GetEffectValue() - 1);
+    }
+
+    void Register() override
+    {
+        OnEffectHitTarget += SpellEffectFn(spell_icecrown_horde_bomber_charge_shield::ChargeShield, EFFECT_0, SPELL_EFFECT_DUMMY);
+    }
+};
+
+// 59288 - shield stacks reduce incoming damage; one stack is consumed per hit.
+class spell_icecrown_horde_bomber_shield : public AuraScript
+{
+    PrepareAuraScript(spell_icecrown_horde_bomber_shield);
+
+    void CalculateAmount(AuraEffect const* /*aurEff*/, int32& amount, bool& /*canBeRecalculated*/)
+    {
+        if (GetHordeInfraGreenBomber(GetUnitOwner()))
+            amount = -1;
+    }
+
+    void Absorb(AuraEffect* /*aurEff*/, DamageInfo& damageInfo, uint32& absorbAmount)
+    {
+        if (!GetHordeInfraGreenBomber(GetTarget()))
+            return;
+
+        absorbAmount = CalculatePct(damageInfo.GetDamage(), GetStackAmount() / 2);
+        ModStackAmount(-1);
+    }
+
+    void Register() override
+    {
+        DoEffectCalcAmount += AuraEffectCalcAmountFn(spell_icecrown_horde_bomber_shield::CalculateAmount, EFFECT_0, SPELL_AURA_SCHOOL_ABSORB);
+        OnEffectAbsorb += AuraEffectAbsorbFn(spell_icecrown_horde_bomber_shield::Absorb, EFFECT_0);
+    }
+};
+
+// 61093 - put out fires on the parent bomber's visual passengers.
+class spell_icecrown_horde_bomber_fight_fire : public SpellScript
+{
+    PrepareSpellScript(spell_icecrown_horde_bomber_fight_fire);
+
+    bool Validate(SpellInfo const* /*spellInfo*/) override
+    {
+        return ValidateSpellInfo({ SPELL_HORDE_BOMBER_FIRE, SPELL_HORDE_BOMBER_EXTINGUISH, SPELL_HORDE_BOMBER_BURNING });
+    }
+
+    void FightFire(SpellEffIndex effIndex)
+    {
+        Unit* caster = GetCaster();
+        Unit* bomber = GetHordeInfraGreenBomber(caster->GetVehicleBase());
+        if (!bomber || !bomber->GetVehicleKit())
+            return;
+
+        PreventHitDefaultEffect(effIndex);
+        Vehicle* kit = bomber->GetVehicleKit();
+        uint8 fireCount = 0;
+        bool attempted = false;
+        for (int8 seat = 3; seat <= 5; ++seat)
+            if (Unit* banner = kit->GetPassenger(seat))
+                if (banner->HasAura(SPELL_HORDE_BOMBER_FIRE))
+                {
+                    if (!attempted)
+                    {
+                        attempted = true;
+                        caster->CastSpell(banner, SPELL_HORDE_BOMBER_EXTINGUISH, true);
+                        if (urand(0, 2))
+                        {
+                            banner->RemoveAurasDueToSpell(SPELL_HORDE_BOMBER_FIRE);
+                            continue;
+                        }
+                    }
+                    ++fireCount;
+                }
+
+        if (!fireCount)
+            caster->RemoveAurasDueToSpell(SPELL_HORDE_BOMBER_BURNING);
+    }
+
+    void Register() override
+    {
+        OnEffectHitTarget += SpellEffectFn(spell_icecrown_horde_bomber_fight_fire::FightFire, EFFECT_0, SPELL_EFFECT_DUMMY);
+    }
+};
+
+// 59622 - launch the actual anti-air rocket at the selected destination.
+class spell_icecrown_horde_bomber_rocket : public SpellScript
+{
+    PrepareSpellScript(spell_icecrown_horde_bomber_rocket);
+
+    void LaunchRocket(SpellEffIndex effIndex)
+    {
+        Unit* caster = GetCaster();
+        if (!GetHordeInfraGreenBomber(caster->GetVehicleBase()))
+            return;
+
+        PreventHitDefaultEffect(effIndex);
+        if (WorldLocation const* destination = GetExplTargetDest())
+            if (int32 rocket = GetEffectInfo(effIndex).CalcValue(caster); rocket > 0)
+                caster->CastSpell(destination->GetPosition(), uint32(rocket), true);
+    }
+
+    void Register() override
+    {
+        OnEffectLaunch += SpellEffectFn(spell_icecrown_horde_bomber_rocket::LaunchRocket, EFFECT_0, SPELL_EFFECT_DUMMY);
+    }
+};
+
 void AddSC_icecrown()
 {
+    RegisterCreatureAI(npc_icecrown_horde_infra_green_bomber);
+    RegisterSpellScript(spell_icecrown_horde_bomber_request);
+    RegisterSpellScript(spell_icecrown_horde_bomber_station);
+    RegisterSpellScript(spell_icecrown_horde_bomber_charge_shield);
+    RegisterSpellScript(spell_icecrown_horde_bomber_shield);
+    RegisterSpellScript(spell_icecrown_horde_bomber_fight_fire);
+    RegisterSpellScript(spell_icecrown_horde_bomber_rocket);
     RegisterCreatureAI(npc_nergeld);
     RegisterSpellScript(spell_icecrown_nergeld_roar);
     RegisterCreatureAI(npc_argent_valiant);
