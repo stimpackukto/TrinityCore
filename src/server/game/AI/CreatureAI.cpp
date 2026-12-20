@@ -337,7 +337,15 @@ void CreatureAI::RemoveExcludedInstanceCombatTargets()
         {
             if (me->GetVictim() == player)
                 me->AttackStop();
-            if (me->GetThreatManager().IsThreatenedBy(player, true))
+
+            // Clearing threat alone leaves the PvE combat reference alive.
+            // Remove that reference as well; otherwise the boss can retain
+            // or reacquire a Feign Death target when mind control ends.
+            auto const& combatRefs = me->GetCombatManager().GetPvECombatRefs();
+            auto combatRef = combatRefs.find(player->GetGUID());
+            if (combatRef != combatRefs.end())
+                combatRef->second->EndCombat();
+            else if (me->GetThreatManager().IsThreatenedBy(player, true))
                 me->GetThreatManager().ClearThreat(player);
         }
     }
