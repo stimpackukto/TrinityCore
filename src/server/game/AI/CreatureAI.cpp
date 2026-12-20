@@ -103,6 +103,13 @@ namespace
 
 }
 
+// Keep boss targeting and the AI controlling charmed players consistent
+// with the encounter's wipe/eligibility checks.
+bool IsPlayerExcludedFromInstanceCombat(Player const* player)
+{
+    return IsPlayerExcludedFromInstanceWipe(player);
+}
+
 CreatureAI::CreatureAI(Creature* creature) : UnitAI(creature), me(creature), _boundary(nullptr), _negateBoundary(false), _isEngaged(false), _moveInLOSLocked(false)
 {
 }
