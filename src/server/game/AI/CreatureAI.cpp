@@ -487,6 +487,11 @@ void CreatureAI::EngagementOver()
     _instanceCombatParticipants.clear();
     _instanceNoHostilesSince = {};
 
+    // Phase 1: discard the just-ended combat's participant roster.
+    // This has no effect on target selection or wipe decisions.
+    if (InstanceScript* instance = me->GetInstanceScript())
+        instance->ClearCombatParticipants(me);
+
     me->AtDisengage();
 }
 
