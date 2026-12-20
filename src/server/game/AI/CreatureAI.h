@@ -20,6 +20,7 @@
 
 #include "Common.h"
 #include "ObjectDefines.h"
+#include "ObjectGuid.h"
 #include "Optional.h"
 #include "QuestDef.h"
 #include "UnitAI.h"
