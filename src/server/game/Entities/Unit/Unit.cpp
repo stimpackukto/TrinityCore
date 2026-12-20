@@ -46,7 +46,6 @@
 #include "Item.h"
 #include "Log.h"
 #include "LootMgr.h"
-#include "Map.h"
 #include "MiscPackets.h"
 #include "MotionMaster.h"
 #include "MovementGenerator.h"
@@ -89,21 +88,6 @@
 
 namespace
 {
-    // Temporary trace of damage/aura paths that can bypass spell target selection.
-    bool ShouldTraceEncounterExitTarget(Unit const* target)
-    {
-        Player const* player = target ? target->ToPlayer() : nullptr;
-        return player && player->IsAlive() && player->FindMap() && player->FindMap()->IsDungeon() &&
-            (IsPlayerExcludedFromInstanceCombat(player) || player->HasUnitFlag2(UNIT_FLAG2_FEIGN_DEATH));
-    }
-
-    bool IsTrackedEncounterDamageSource(Unit const* source)
-    {
-        Creature const* creature = source ? source->ToCreature() : nullptr;
-        InstanceScript* instance = creature ? creature->GetInstanceScript() : nullptr;
-        return instance && instance->IsTrackingCombatParticipants(creature);
-    }
-
     enum CustomPrecisionShotData
     {
         // 실제 사용하는 최상급 화살통 / 탄약주머니 Entry로 확인해서 맞춰라.
@@ -808,22 +792,6 @@ bool Unit::HasBreakableByDamageCrowdControlAura(Unit* excludeCasterChannel) cons
 
 /*static*/ uint32 Unit::DealDamage(Unit* attacker, Unit* victim, uint32 damage, CleanDamage const* cleanDamage, DamageEffectType damagetype, SpellSchoolMask damageSchoolMask, SpellInfo const* spellProto, bool durabilityLoss)
 {
-    bool const traceEncounterExit = ShouldTraceEncounterExitTarget(victim);
-    if (traceEncounterExit)
-    {
-        TC_LOG_WARN("entities.unit",
-            "[ENCOUNTER_EXIT_TRACE] stage=DAMAGE_ENTRY map={} instance={} target={} targetGuid={} "
-            "spell={} damageType={} damage={} health={} caster={} casterEntry={} casterTracked={} "
-            "charmerOrOwner={} excluded={} feignAura={} feignFlag={} diedState={}",
-            victim->FindMap()->GetId(), victim->GetInstanceId(), victim->GetName(), victim->GetGUID().ToString(),
-            spellProto ? spellProto->Id : 0, static_cast<uint32>(damagetype), damage, victim->GetHealth(),
-            attacker ? attacker->GetGUID().ToString() : "none", attacker ? attacker->GetEntry() : 0,
-            IsTrackedEncounterDamageSource(attacker),
-            attacker ? attacker->GetCharmerOrOwnerGUID().ToString() : "none",
-            IsPlayerExcludedFromInstanceCombat(victim->ToPlayer()), victim->HasAuraType(SPELL_AURA_FEIGN_DEATH),
-            victim->HasUnitFlag2(UNIT_FLAG2_FEIGN_DEATH), victim->HasUnitState(UNIT_STATE_DIED));
-    }
-
     uint32 rage_damage = damage + (cleanDamage ? cleanDamage->absorbed_damage : 0);
 
     if (UnitAI* victimAI = victim->GetAI())
@@ -1045,16 +1013,6 @@ bool Unit::HasBreakableByDamageCrowdControlAura(Unit* excludeCasterChannel) cons
 			creatureVictim->LowerPlayerDamageReq(health);
 		}
 	}
-
-    if (traceEncounterExit)
-    {
-        TC_LOG_WARN("entities.unit",
-            "[ENCOUNTER_EXIT_TRACE] stage=DAMAGE_COMMIT target={} targetGuid={} "
-            "spell={} damageType={} damage={} healthBefore={} caster={}",
-            victim->GetName(), victim->GetGUID().ToString(), spellProto ? spellProto->Id : 0,
-            static_cast<uint32>(damagetype), damage, health,
-            attacker ? attacker->GetGUID().ToString() : "none");
-    }
 
     if (health <= damage)
     {
@@ -3570,20 +3528,6 @@ AuraApplication* Unit::_CreateAuraApplication(Aura* aura, uint8 effMask)
     Unit* caster = aura->GetCaster();
 
     AuraApplication * aurApp = new AuraApplication(this, caster, aura, effMask);
-    if (ShouldTraceEncounterExitTarget(this))
-    {
-        TC_LOG_WARN("entities.unit",
-            "[ENCOUNTER_EXIT_TRACE] stage=AURA_REGISTER map={} instance={} target={} targetGuid={} "
-            "spell={} effects={} positive={} caster={} casterEntry={} casterTracked={} charmerOrOwner={} "
-            "excluded={} feignAura={} feignFlag={} diedState={}",
-            FindMap()->GetId(), GetInstanceId(), GetName(), GetGUID().ToString(), aurId,
-            static_cast<uint32>(effMask), aurApp->IsPositive(), aura->GetCasterGUID().ToString(),
-            caster ? caster->GetEntry() : 0, IsTrackedEncounterDamageSource(caster),
-            caster ? caster->GetCharmerOrOwnerGUID().ToString() : "none",
-            IsPlayerExcludedFromInstanceCombat(ToPlayer()), HasAuraType(SPELL_AURA_FEIGN_DEATH),
-            HasUnitFlag2(UNIT_FLAG2_FEIGN_DEATH), HasUnitState(UNIT_STATE_DIED));
-    }
-
     m_appliedAuras.insert(AuraApplicationMap::value_type(aurId, aurApp));
 
     if (aurSpellInfo->AuraInterruptFlags)
