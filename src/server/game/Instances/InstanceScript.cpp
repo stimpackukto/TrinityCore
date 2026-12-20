@@ -28,6 +28,7 @@
 #include "LFGMgr.h"
 #include "Log.h"
 #include "Map.h"
+#include "MapReference.h"
 #include "ObjectMgr.h"
 #include "Opcodes.h"
 #include "Pet.h"
