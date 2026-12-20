@@ -752,6 +752,9 @@ void BossAI::_JustEngagedWith(Unit* who)
         }
 
         instance->SetBossState(_bossId, IN_PROGRESS);
+        // Snapshot all players currently in the boss's Area ID, regardless
+        // of raid size, damage dealt, or current threat.
+        instance->BeginCombatParticipants(me);
     }
 
     me->SetCombatPulseDelay(5);
