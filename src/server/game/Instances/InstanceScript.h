@@ -202,14 +202,12 @@ class TC_GAME_API InstanceScript : public ZoneScript
         // Called when a player successfully leaves the instance.
         virtual void OnPlayerLeave(Player* /*player*/) { }
 
-        // Phase 1: record players who established an actual PvE combat
-        // reference with a creature in this specific instance.
-        // The snapshot distinguishes recorded participation from currently
-        // active combat; it does not decide wipes or reset encounters.
-        void RecordCombatParticipant(Creature const* creature, Player const* player);
-        void ClearCombatParticipants(Creature const* creature);
-        std::vector<ObjectGuid> GetRecordedCombatParticipants(Creature const* creature) const;
-        std::vector<ObjectGuid> GetActiveCombatParticipants(Creature const* creature) const;
+        // Capture the combat roster once, when a boss enters combat.
+        // Registration is based on the boss's current Area ID in this instance.
+        void BeginCombatParticipants(Creature const* boss);
+        void ClearCombatParticipants(Creature const* boss);
+        bool IsTrackingCombatParticipants(Creature const* boss) const;
+        std::vector<ObjectGuid> GetRecordedCombatParticipants(Creature const* boss) const;
 
         // Handle open / close objects
         // * use HandleGameObject(0, boolen, GO); in OnObjectCreate in instance scripts
