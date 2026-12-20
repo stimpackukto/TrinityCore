@@ -2009,8 +2009,20 @@ struct npc_icecrown_horde_infra_green_bomber : public NullCreatureAI
     {
         if (_started && !_finished && attacker && attacker != me)
         {
-            if (uint32 stacks = me->GetAuraCount(SPELL_HORDE_BOMBER_SHIELD))
-                TC_LOG_INFO("scripts", "HordeBomber hit: entry={} attacker={} remainingDamage={} shield={}", me->GetEntry(), attacker->GetEntry(), damage, stacks);
+            // The bomber itself is the damage recipient. Apply its shared shield
+            // here as well for damage paths that bypass the school-absorb handler.
+            // The parent aura's absorb handler deliberately leaves this to the AI.
+            if (damage)
+                if (Aura* shield = me->GetAura(SPELL_HORDE_BOMBER_SHIELD))
+                {
+                    uint32 const stacks = shield->GetStackAmount();
+                    uint32 const absorbed = CalculatePct(damage, stacks / 2);
+                    TC_LOG_INFO("scripts", "HordeBomber absorb: entry={} target={} stacks={} incoming={} absorbed={} source=AI", me->GetEntry(), me->GetEntry(), stacks, damage, absorbed);
+                    damage -= absorbed;
+                    shield->ModStackAmount(-1);
+                }
+
+            TC_LOG_INFO("scripts", "HordeBomber hit: entry={} attacker={} remainingDamage={} shield={}", me->GetEntry(), attacker->GetEntry(), damage, me->GetAuraCount(SPELL_HORDE_BOMBER_SHIELD));
 
             if (damage && me->HealthBelowPct(80) && urand(0, 1))
                 SpreadFire();
@@ -2035,6 +2047,7 @@ struct npc_icecrown_horde_infra_green_bomber : public NullCreatureAI
                 if (!banner->HasAura(SPELL_HORDE_BOMBER_FIRE))
                 {
                     banner->AddAura(SPELL_HORDE_BOMBER_FIRE, banner);
+                    TC_LOG_INFO("scripts", "HordeBomber ignite: entry={} seat={} burning={}", me->GetEntry(), int32(seat), banner->HasAura(SPELL_HORDE_BOMBER_FIRE));
                     break;
                 }
     }
@@ -2285,6 +2298,14 @@ class spell_icecrown_horde_bomber_shield : public AuraScript
         if (!bomber)
             return;
 
+        // Parent damage is reduced in DamageTaken, including damage paths that
+        // do not run this hook. Never absorb it a second time here.
+        if (GetTarget() == bomber)
+        {
+            absorbAmount = 0;
+            return;
+        }
+
         // The stations mirror the parent bomber's shield for the rider UI.
         // All absorbed hits must consume the same authoritative stack pool.
         Aura* shield = bomber->GetAura(SPELL_HORDE_BOMBER_SHIELD);
@@ -2332,30 +2353,38 @@ class spell_icecrown_horde_bomber_fight_fire : public SpellScript
 
         PreventHitDefaultEffect(effIndex);
         Vehicle* kit = bomber->GetVehicleKit();
-        uint8 fireCount = 0;
-        bool attempted = false;
+        uint8 fireCountBefore = 0;
+        Unit* fireTarget = nullptr;
         for (int8 seat = 3; seat <= 5; ++seat)
             if (Unit* banner = kit->GetPassenger(seat))
                 if (banner->HasAura(SPELL_HORDE_BOMBER_FIRE))
                 {
-                    if (!attempted)
-                    {
-                        attempted = true;
-                        caster->CastSpell(banner, SPELL_HORDE_BOMBER_EXTINGUISH, true);
-                        if (urand(0, 2))
-                        {
-                            banner->RemoveAurasDueToSpell(SPELL_HORDE_BOMBER_FIRE);
-                            continue;
-                        }
-                    }
-                    ++fireCount;
+                    ++fireCountBefore;
+                    if (!fireTarget)
+                        fireTarget = banner;
                 }
+
+        bool success = false;
+        if (fireTarget)
+        {
+            caster->CastSpell(fireTarget, SPELL_HORDE_BOMBER_EXTINGUISH, true);
+            if (urand(0, 2))
+                fireTarget->RemoveAurasDueToSpell(SPELL_HORDE_BOMBER_FIRE);
+            success = !fireTarget->HasAura(SPELL_HORDE_BOMBER_FIRE);
+        }
+
+        // Recount actual auras instead of assuming that the visual target was cleared.
+        uint8 fireCount = 0;
+        for (int8 seat = 3; seat <= 5; ++seat)
+            if (Unit* banner = kit->GetPassenger(seat))
+                if (banner->HasAura(SPELL_HORDE_BOMBER_FIRE))
+                    ++fireCount;
 
         if (!fireCount)
             if (Unit* engineering = kit->GetPassenger(HORDE_BOMBER_SEAT_ENGINEERING))
                 engineering->RemoveAurasDueToSpell(SPELL_HORDE_BOMBER_BURNING);
 
-        TC_LOG_INFO("scripts", "HordeBomber extinguish: entry={} attempted={} remaining={}", bomber->GetEntry(), attempted, uint32(fireCount));
+        TC_LOG_INFO("scripts", "HordeBomber extinguish: entry={} attempted={} success={} before={} remaining={}", bomber->GetEntry(), fireTarget != nullptr, success, uint32(fireCountBefore), uint32(fireCount));
     }
 
     void Register() override
