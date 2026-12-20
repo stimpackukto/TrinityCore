@@ -633,6 +633,10 @@ public:
 
         void Reset() override
         {
+            for (ObjectGuid const& guid : Patients)
+                if (Creature* patient = ObjectAccessor::GetCreature(*me, guid))
+                    patient->DespawnOrUnsummon();
+
             Initialize();
             me->RemoveUnitFlag(UNIT_FLAG_UNINTERACTIBLE);
         }
@@ -662,8 +666,13 @@ public:
             me->SetUnitFlag(UNIT_FLAG_UNINTERACTIBLE);
         }
 
-        void PatientDied(Position const* point)
+        void PatientDied(Creature* soldier, Position const* point)
         {
+            if (!Event || std::find(Patients.begin(), Patients.end(), soldier->GetGUID()) == Patients.end())
+                return;
+
+            Patients.remove(soldier->GetGUID());
+
             Player* player = ObjectAccessor::GetPlayer(*me, PlayerGUID);
             if (player && ((player->GetQuestStatus(6624) == QUEST_STATUS_INCOMPLETE) || (player->GetQuestStatus(6622) == QUEST_STATUS_INCOMPLETE)))
             {
@@ -687,37 +696,31 @@ public:
                 Reset();
         }
 
-        void PatientSaved(Creature* /*soldier*/, Player* player, Position const* point)
+        bool PatientSaved(Creature* soldier, Player* player, Position const* point)
         {
-            if (player && PlayerGUID == player->GetGUID())
+            if (!Event || !player || PlayerGUID != player->GetGUID() ||
+                std::find(Patients.begin(), Patients.end(), soldier->GetGUID()) == Patients.end())
+                return false;
+
+            if (player->GetQuestStatus(6624) != QUEST_STATUS_INCOMPLETE && player->GetQuestStatus(6622) != QUEST_STATUS_INCOMPLETE)
+                return false;
+
+            Patients.remove(soldier->GetGUID());
+            ++PatientSavedCount;
+
+            if (PatientSavedCount == 15)
             {
-                if ((player->GetQuestStatus(6624) == QUEST_STATUS_INCOMPLETE) || (player->GetQuestStatus(6622) == QUEST_STATUS_INCOMPLETE))
-                {
-                    ++PatientSavedCount;
+                if (player->GetQuestStatus(6624) == QUEST_STATUS_INCOMPLETE)
+                    player->AreaExploredOrEventHappens(6624);
+                else if (player->GetQuestStatus(6622) == QUEST_STATUS_INCOMPLETE)
+                    player->AreaExploredOrEventHappens(6622);
 
-                    if (PatientSavedCount == 15)
-                    {
-                        if (!Patients.empty())
-                        {
-                            for (GuidList::const_iterator itr = Patients.begin(); itr != Patients.end(); ++itr)
-                            {
-                                if (Creature* patient = ObjectAccessor::GetCreature(*me, *itr))
-                                    patient->setDeathState(JUST_DIED);
-                            }
-                        }
-
-                        if (player->GetQuestStatus(6624) == QUEST_STATUS_INCOMPLETE)
-                            player->AreaExploredOrEventHappens(6624);
-                        else if (player->GetQuestStatus(6622) == QUEST_STATUS_INCOMPLETE)
-                            player->AreaExploredOrEventHappens(6622);
-
-                        Reset();
-                        return;
-                    }
-
-                    Coordinates.push_back(point);
-                }
+                Reset();
+                return true;
             }
+
+            Coordinates.push_back(point);
+            return true;
         }
 
         void UpdateAI(uint32 diff) override;
@@ -757,10 +760,14 @@ public:
         {
             DoctorGUID.Clear();
             Coord = nullptr;
+            RemainingLife = 0;
+            Treated = false;
         }
 
         ObjectGuid DoctorGUID;
         Position const* Coord;
+        uint32 RemainingLife;
+        bool Treated;
 
         void Reset() override
         {
@@ -782,14 +789,17 @@ public:
                 case 12923:
                 case 12938:                                     //Injured Soldier
                     me->SetHealth(me->CountPctFromMaxHealth(75));
+                    RemainingLife = 75000;
                     break;
                 case 12924:
                 case 12936:                                     //Badly injured Soldier
                     me->SetHealth(me->CountPctFromMaxHealth(50));
+                    RemainingLife = 50000;
                     break;
                 case 12925:
                 case 12937:                                     //Critically injured Soldier
                     me->SetHealth(me->CountPctFromMaxHealth(25));
+                    RemainingLife = 25000;
                     break;
             }
         }
@@ -799,13 +809,14 @@ public:
         void SpellHit(WorldObject* caster, SpellInfo const* spellInfo) override
         {
             Player* player = caster->ToPlayer();
-            if (!player || !me->IsAlive() || spellInfo->Id != 20804)
+            if (!player || !me->IsAlive() || Treated || spellInfo->Id != 20804 || DoctorGUID.IsEmpty())
                 return;
 
-            if (player->GetQuestStatus(6624) == QUEST_STATUS_INCOMPLETE || player->GetQuestStatus(6622) == QUEST_STATUS_INCOMPLETE)
-                if (!DoctorGUID.IsEmpty())
-                    if (Creature* doctor = ObjectAccessor::GetCreature(*me, DoctorGUID))
-                        ENSURE_AI(npc_doctor::npc_doctorAI, doctor->AI())->PatientSaved(me, player, Coord);
+            Creature* doctor = ObjectAccessor::GetCreature(*me, DoctorGUID);
+            if (!doctor || !ENSURE_AI(npc_doctor::npc_doctorAI, doctor->AI())->PatientSaved(me, player, Coord))
+                return;
+
+            Treated = true;
 
             //make uninteractible
             me->SetUnitFlag(UNIT_FLAG_UNINTERACTIBLE);
@@ -834,25 +845,34 @@ public:
                     me->GetMotionMaster()->MovePoint(0, A_RUNTOX, A_RUNTOY, A_RUNTOZ);
                     break;
             }
+
+            me->DespawnOrUnsummon(5s);
         }
 
-        void UpdateAI(uint32 /*diff*/) override
+        void UpdateAI(uint32 diff) override
         {
-            //lower HP on every world tick makes it a useful counter, not officlone though
-            if (me->IsAlive() && me->GetHealth() > 6)
-                me->ModifyHealth(-5);
+            if (!me->IsAlive() || Treated)
+                return;
 
-            if (me->IsAlive() && me->GetHealth() <= 6)
+            // Lose one percentage point of maximum health per second, independent of world tick frequency.
+            if (RemainingLife > diff)
             {
-                me->RemoveUnitFlag(UNIT_FLAG_IN_COMBAT);
-                me->SetUnitFlag(UNIT_FLAG_UNINTERACTIBLE);
-                me->setDeathState(JUST_DIED);
-                me->SetDynamicFlag(32);
-
-                if (!DoctorGUID.IsEmpty())
-                    if (Creature* doctor = ObjectAccessor::GetCreature((*me), DoctorGUID))
-                        ENSURE_AI(npc_doctor::npc_doctorAI, doctor->AI())->PatientDied(Coord);
+                RemainingLife -= diff;
+                uint32 health = std::max(1u, me->CountPctFromMaxHealth((RemainingLife + 999) / 1000));
+                if (me->GetHealth() > health)
+                    me->SetHealth(health);
+                return;
             }
+
+            RemainingLife = 0;
+            me->RemoveUnitFlag(UNIT_FLAG_IN_COMBAT);
+            me->SetUnitFlag(UNIT_FLAG_UNINTERACTIBLE);
+            me->setDeathState(JUST_DIED);
+            me->SetDynamicFlag(32);
+
+            if (!DoctorGUID.IsEmpty())
+                if (Creature* doctor = ObjectAccessor::GetCreature(*me, DoctorGUID))
+                    ENSURE_AI(npc_doctor::npc_doctorAI, doctor->AI())->PatientDied(me, Coord);
         }
     };
 
@@ -864,11 +884,9 @@ public:
 
 void npc_doctor::npc_doctorAI::UpdateAI(uint32 diff)
 {
+    // Stop spawning at the limit, but let the remaining patients be treated or die.
     if (Event && SummonPatientCount >= 20)
-    {
-        Reset();
         return;
-    }
 
     if (Event)
     {
@@ -895,17 +913,17 @@ void npc_doctor::npc_doctorAI::UpdateAI(uint32 diff)
             std::vector<Position const*>::iterator point = Coordinates.begin();
             std::advance(point, urand(0, Coordinates.size() - 1));
 
-            if (Creature* Patient = me->SummonCreature(patientEntry, **point, TEMPSUMMON_TIMED_DESPAWN_OUT_OF_COMBAT, 5s))
+            if (Creature* Patient = me->SummonCreature(patientEntry, **point, TEMPSUMMON_CORPSE_TIMED_DESPAWN, 5s))
             {
                 Patients.push_back(Patient->GetGUID());
                 ENSURE_AI(npc_injured_patient::npc_injured_patientAI, Patient->AI())->DoctorGUID = me->GetGUID();
                 ENSURE_AI(npc_injured_patient::npc_injured_patientAI, Patient->AI())->Coord = *point;
 
                 Coordinates.erase(point);
+                ++SummonPatientCount;
             }
 
             SummonPatientTimer = 10000;
-            ++SummonPatientCount;
         }
         else
             SummonPatientTimer -= diff;
