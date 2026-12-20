@@ -104,6 +104,12 @@ void InstanceScript::RecordCombatParticipant(Creature const* creature, Player co
     _encounterCombatParticipants[creature->GetGUID()].insert(player->GetGUID());
 }
 
+void InstanceScript::ClearCombatParticipants(Creature const* creature)
+{
+    if (creature)
+        _encounterCombatParticipants.erase(creature->GetGUID());
+}
+
 // Only players still physically present in this instance are returned.
 // This is historical participation, not a wipe decision.
 std::vector<ObjectGuid> InstanceScript::GetRecordedCombatParticipants(Creature const* creature) const
