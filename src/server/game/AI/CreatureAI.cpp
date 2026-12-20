@@ -26,6 +26,7 @@
  */
 
 #include "CreatureAI.h"
+#include "CombatManager.h"
 #include "AreaBoundary.h"
 #include "Creature.h"
 #include "CreatureAIImpl.h"
@@ -335,6 +336,33 @@ void CreatureAI::RemoveExcludedInstanceCombatTargets()
     }
 }
 
+// Reconnect every eligible Area ID roster member to the boss's real
+// PvE combat/threat list, even when outside the normal aggro radius.
+// Do not reconnect deliberate encounter exits (Feign Death, Divine
+// Intervention, Vanish, completed Invisibility, Shadowmeld).
+void CreatureAI::SyncInstanceCombatTargets()
+{
+    InstanceScript* instance = me->GetInstanceScript();
+    if (!instance || !instance->IsTrackingCombatParticipants(me))
+        return;
+
+    std::vector<ObjectGuid> const participants = instance->GetRecordedCombatParticipants(me);
+    for (MapReference const& ref : me->GetMap()->GetPlayers())
+    {
+        Player* player = ref.GetSource();
+        if (!player || !player->IsInWorld() || !player->IsAlive() || player->IsGameMaster() ||
+            std::find(participants.begin(), participants.end(), player->GetGUID()) == participants.end() ||
+            IsPlayerExcludedFromInstanceWipe(player))
+            continue;
+
+        // Boss-controlled characters retain participation, but cannot be
+        // made hostile until the control effect ends.
+        if (!me->GetCombatManager().IsInCombatWith(player) &&
+            CombatManager::CanBeginCombat(me, player))
+            me->EngageWithTarget(player);
+    }
+}
+
 bool CreatureAI::HasEligibleInstanceCombatParticipant() const
 {
     InstanceScript* instance = me->GetInstanceScript();
@@ -378,6 +406,10 @@ bool CreatureAI::UpdateVictim()
                 EnterEvadeMode(EVADE_REASON_NO_HOSTILES);
                 return false;
             }
+
+            // Registration is not the same as aggro. Keep every eligible
+            // registered player on the real encounter combat list.
+            SyncInstanceCombatTargets();
         }
     }
 
