@@ -17,6 +17,7 @@
 
 #include "ScriptedCreature.h"
 #include "AreaBoundary.h"
+#include "CombatManager.h"
 #include "Cell.h"
 #include "CellImpl.h"
 #include "Containers.h"
@@ -34,6 +35,7 @@
 
 #include "DatabaseEnv.h"
 #include "Map.h"
+#include "MapReference.h"
 #include "Player.h"
 #include <algorithm>
 #include <ctime>
@@ -759,7 +761,32 @@ void BossAI::_JustEngagedWith(Unit* who)
 
     me->SetCombatPulseDelay(5);
     me->setActive(true);
-    DoZoneInCombat();
+
+    if (instance && instance->IsTrackingCombatParticipants(me))
+    {
+        // The previous zone-wide aggro included every player in the entire
+        // instance. Engage only the combat-start Area ID snapshot instead.
+        std::vector<ObjectGuid> const participants = instance->GetRecordedCombatParticipants(me);
+        for (MapReference const& ref : me->GetMap()->GetPlayers())
+        {
+            Player* player = ref.GetSource();
+            if (!player || !player->IsAlive() || !player->IsInWorld() ||
+                std::find(participants.begin(), participants.end(), player->GetGUID()) == participants.end() ||
+                !CombatManager::CanBeginCombat(me, player))
+                continue;
+
+            me->EngageWithTarget(player);
+            for (Unit* pet : player->m_Controlled)
+                if (CombatManager::CanBeginCombat(me, pet))
+                    me->EngageWithTarget(pet);
+            if (Unit* vehicle = player->GetVehicleBase())
+                if (CombatManager::CanBeginCombat(me, vehicle))
+                    me->EngageWithTarget(vehicle);
+        }
+    }
+    else
+        DoZoneInCombat();
+
     ScheduleTasks();
 }
 
