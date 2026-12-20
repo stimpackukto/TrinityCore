@@ -1,5 +1,5 @@
 -- Horde Infra-green Bomber quests: 13373, 13374, 13376, 13406.
--- Apply to the TEST world database manually after building the matching worldserver.
+-- Applied automatically by the world database updater on worldserver startup.
 -- Requires zone_icecrown.cpp from the same patch. Safe to reapply.
 -- Flight waypoints adapted from AzerothCore (GPL-2.0-or-later):
 -- https://github.com/azerothcore/azerothcore-wotlk/blob/3cc54445b02aca42bcae0478f572e47406bc5d33/data/sql/base/db_world/waypoints.sql
