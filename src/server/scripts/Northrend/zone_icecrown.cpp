@@ -27,10 +27,13 @@
 #include "ScriptedGossip.h"
 #include "Spell.h"
 #include "SpellAuras.h"
+#include "SpellAuraEffects.h"
 #include "SpellScript.h"
 #include "TemporarySummon.h"
 #include "Vehicle.h"
 #include "WaypointManager.h"
+#include "WorldSession.h"
+#include <memory>
 
 /*######
 ## npc_argent_valiant
@@ -1727,6 +1730,7 @@ enum HordeInfraGreenBomber
     HORDE_BOMBER_SEAT_BAY = 0,
     HORDE_BOMBER_SEAT_TURRET = 1,
     HORDE_BOMBER_SEAT_ENGINEERING = 2,
+    HORDE_BOMBER_COMBAT_PHASE = 4,
 
     EVENT_HORDE_BOMBER_BOARD = 1,
     EVENT_HORDE_BOMBER_CHECK_RIDER,
@@ -1748,6 +1752,111 @@ Unit* GetHordeInfraGreenBomber(Unit* unit)
 
     return nullptr;
 }
+
+// Only grant the missing combat-phase bit; never replace a player's existing phases.
+struct HordeBomberPhaseState
+{
+    void Apply(Player* player, Unit* bomber)
+    {
+        if (!Active)
+            return;
+
+        uint32 const currentMask = player->GetPhaseMask();
+        uint32 const combatMask = currentMask | HORDE_BOMBER_COMBAT_PHASE;
+        if (currentMask != combatMask)
+        {
+            OriginalMask = currentMask;
+            AppliedMask = combatMask;
+        }
+
+        // Nested stations must share the rider's phase, including unoccupied stations.
+        if (bomber->GetPhaseMask() != combatMask)
+            bomber->SetPhaseMask(combatMask, true);
+
+        if (Vehicle* kit = bomber->GetVehicleKit())
+            for (int8 seat = 0; seat < 8; ++seat)
+                if (Unit* passenger = kit->GetPassenger(seat))
+                    if (passenger->GetPhaseMask() != combatMask)
+                        passenger->SetPhaseMask(combatMask, true);
+
+        if (currentMask != combatMask)
+        {
+            player->SetPhaseMask(combatMask, true);
+            if (player->GetSession())
+                player->GetSession()->SendSetPhaseShift(combatMask);
+        }
+    }
+
+    void Restore(Player* player)
+    {
+        if (!Active)
+            return;
+
+        Active = false;
+
+        // Respect later phase changes and any real phase aura which now supplies bit 4.
+        if (!AppliedMask || player->IsGameMaster() || player->GetPhaseMask() != AppliedMask)
+            return;
+
+        for (AuraEffect const* effect : player->GetAuraEffectsByType(SPELL_AURA_PHASE))
+            if (uint32(effect->GetMiscValue()) & HORDE_BOMBER_COMBAT_PHASE)
+                return;
+
+        player->SetPhaseMask(OriginalMask, true);
+        if (player->GetSession())
+            player->GetSession()->SendSetPhaseShift(OriginalMask);
+    }
+
+    uint32 OriginalMask = 0;
+    uint32 AppliedMask = 0;
+    bool Active = true;
+};
+
+// Owned by the rider's event processor, so a removed bomber cannot strand the phase.
+// Allow the same three short missing-rider checks as the bomber's station-switch logic.
+class HordeBomberPhaseEvent : public BasicEvent
+{
+public:
+    HordeBomberPhaseEvent(Player* player, ObjectGuid bomberGuid, std::shared_ptr<HordeBomberPhaseState> state)
+        : _player(player), _bomberGuid(bomberGuid), _state(std::move(state)) { }
+
+    bool Execute(uint64, uint32) override
+    {
+        if (!_state->Active)
+            return true;
+
+        if (_player->IsInWorld() && _player->IsAlive() && _player->GetMapId() == 571)
+        {
+            Unit* bomber = GetHordeInfraGreenBomber(_player->GetVehicleBase());
+            if (bomber && bomber->GetGUID() == _bomberGuid)
+            {
+                _missingChecks = 0;
+                _state->Apply(_player, bomber);
+                _player->m_Events.AddEventAtOffset(this, 1s);
+                return false;
+            }
+
+            if (!bomber && ++_missingChecks < 3)
+            {
+                _player->m_Events.AddEventAtOffset(this, 1s);
+                return false;
+            }
+        }
+
+        if (_player->IsInWorld())
+            _state->Restore(_player);
+        else
+            _state->Active = false;
+
+        return true;
+    }
+
+private:
+    Player* _player;
+    ObjectGuid _bomberGuid;
+    std::shared_ptr<HordeBomberPhaseState> _state;
+    uint8 _missingChecks = 0;
+};
 
 bool HasBomberQuest(Player const* player, uint32 questId)
 {
@@ -1863,6 +1972,9 @@ struct npc_icecrown_horde_infra_green_bomber : public NullCreatureAI
                 if (owner->IsAlive() && !owner->HasAura(SPELL_HORDE_BOMBER_PARACHUTE))
                     owner->CastSpell(owner, SPELL_HORDE_BOMBER_PARACHUTE, true);
             }
+
+            if (_phaseState)
+                _phaseState->Restore(owner);
         }
 
         me->DespawnOrUnsummon(1ms);
@@ -1920,6 +2032,9 @@ struct npc_icecrown_horde_infra_green_bomber : public NullCreatureAI
         if (IsOwnerAboard(owner))
         {
             _started = true;
+            _phaseState = std::make_shared<HordeBomberPhaseState>();
+            _phaseState->Apply(owner, me);
+            owner->m_Events.AddEventAtOffset(new HordeBomberPhaseEvent(owner, me->GetGUID(), _phaseState), 1s);
             owner->RemoveAurasDueToSpell(SPELL_HORDE_BOMBER_WAITING);
             owner->CastSpell(owner, SPELL_HORDE_BOMBER_FLIGHT_ORDERS, true);
             // Reassert the flight flags after the asynchronous seat installation.
@@ -2029,6 +2144,7 @@ struct npc_icecrown_horde_infra_green_bomber : public NullCreatureAI
 
 private:
     EventMap _events;
+    std::shared_ptr<HordeBomberPhaseState> _phaseState;
     uint8 _boardAttempts = 0;
     uint8 _missingRiderChecks = 0;
     bool _started = false;
