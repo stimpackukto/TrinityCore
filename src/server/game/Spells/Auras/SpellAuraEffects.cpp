@@ -22,6 +22,10 @@
 #include "CellImpl.h"
 #include "Common.h"
 #include "DBCStores.h"
+#include "Creature.h"
+#include "CreatureAI.h"
+#include "InstanceScript.h"
+#include "Map.h"
 #include "GridNotifiersImpl.h"
 #include "Item.h"
 #include "Log.h"
@@ -43,6 +47,27 @@
 #include "Vehicle.h"
 #include "WorldPacket.h"
 #include <numeric>
+
+namespace
+{
+    // A previously applied hostile boss aura can keep ticking after its
+    // target has left the encounter through Feign Death/Intervention/Vanish.
+    // Target selection in Spell.cpp cannot stop these existing aura ticks.
+    bool IsExcludedBossPeriodicTarget(Unit const* target, Unit const* caster, SpellInfo const* spellInfo)
+    {
+        if (!target || !caster || !spellInfo || spellInfo->IsPositive() ||
+            !caster->GetMap()->IsDungeon())
+            return false;
+
+        Creature const* boss = caster->ToCreature();
+        Player const* player = target->ToPlayer();
+        if (!boss || !player || !IsPlayerExcludedFromInstanceCombat(player))
+            return false;
+
+        InstanceScript* instance = boss->GetInstanceScript();
+        return instance && instance->IsTrackingCombatParticipants(boss);
+    }
+}
 
 //
 // EFFECT HANDLER NOTES
@@ -5039,7 +5064,7 @@ void AuraEffect::HandlePeriodicTriggerSpellWithValueAuraTick(Unit* target, Unit*
 
 void AuraEffect::HandlePeriodicDamageAurasTick(Unit* target, Unit* caster) const
 {
-    if (!target->IsAlive())
+    if (!target->IsAlive() || IsExcludedBossPeriodicTarget(target, caster, GetSpellInfo()))
         return;
 
     if (target->HasUnitState(UNIT_STATE_ISOLATED) || target->IsImmunedToDamage(GetSpellInfo()))
@@ -5152,7 +5177,7 @@ void AuraEffect::HandlePeriodicDamageAurasTick(Unit* target, Unit* caster) const
 
 void AuraEffect::HandlePeriodicHealthLeechAuraTick(Unit* target, Unit* caster) const
 {
-    if (!target->IsAlive())
+    if (!target->IsAlive() || IsExcludedBossPeriodicTarget(target, caster, GetSpellInfo()))
         return;
 
     if (target->HasUnitState(UNIT_STATE_ISOLATED) || target->IsImmunedToDamage(GetSpellInfo()))
