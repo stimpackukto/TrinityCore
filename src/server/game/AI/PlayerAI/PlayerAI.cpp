@@ -18,6 +18,8 @@
 #include "PlayerAI.h"
 #include "CommonHelpers.h"
 #include "Creature.h"
+#include "CreatureAI.h"
+#include "Map.h"
 #include "Item.h"
 #include "MotionMaster.h"
 #include "ObjectAccessor.h"
@@ -627,8 +629,17 @@ bool SimpleCharmedPlayerAI::CanAIAttack(Unit const* who) const
     if (!me->IsValidAttackTarget(who) || who->HasBreakableByDamageCrowdControlAura())
         return false;
     if (Unit* charmer = me->GetCharmer())
+    {
         if (!charmer->IsValidAttackTarget(who))
             return false;
+
+        // Encounter-exit abilities must also protect against the AI of
+        // another player temporarily controlled by the dungeon boss.
+        if (charmer->GetMap()->IsDungeon())
+            if (Player const* targetPlayer = who->ToPlayer())
+                if (IsPlayerExcludedFromInstanceCombat(targetPlayer))
+                    return false;
+    }
     return UnitAI::CanAIAttack(who);
 }
 
