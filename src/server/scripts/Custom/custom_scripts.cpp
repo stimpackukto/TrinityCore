@@ -1289,18 +1289,45 @@ class inactive_character_lock_player : public PlayerScript
 public:
     inactive_character_lock_player() : PlayerScript("inactive_character_lock_player") { }
 
+    // A newly created character must never inherit archive/lock records
+    // that may remain from an older character with the same GUID.
+    void ClearStaleNewCharacterRecords(Player* player)
+    {
+        if (!player)
+            return;
+
+        uint32 guid = player->GetGUID().GetCounter();
+        CharacterDatabase.PExecute(
+            "DELETE FROM appdata.inactive_character_lock WHERE guid = {}", guid);
+        CharacterDatabase.PExecute(
+            "DELETE FROM appdata.character_archive_log WHERE guid = {}", guid);
+    }
+
+    void OnCreate(Player* player) override
+    {
+        ClearStaleNewCharacterRecords(player);
+    }
+
     bool IsLocked(Player* player)
     {
         if (!player)
             return false;
 
+        // GUID alone can match an orphaned record. Verify both the
+        // account and the character identity before enforcing a lock.
+        std::string name = player->GetName();
+        CharacterDatabase.EscapeString(name);
         QueryResult result = CharacterDatabase.PQuery(
             "SELECT 1 "
             "FROM appdata.inactive_character_lock "
             "WHERE guid = {} "
+            "AND account_id = {} "
+            "AND name = '{}' "
             "AND active = 1 "
             "LIMIT 1",
-            player->GetGUID().GetCounter()
+            player->GetGUID().GetCounter(),
+            player->GetSession()->GetAccountId(),
+            name
         );
 
         return result != nullptr;
@@ -1317,8 +1344,18 @@ public:
         ChatHandler(player->GetSession()).PSendSysMessage("장기 미접속 캐릭터로 분류되어 현재 이용이 제한되었습니다.");
     }
 
-    void OnLogin(Player* player, bool /*firstLogin*/) override
+    void OnLogin(Player* player, bool firstLogin) override
     {
+        // Also protect characters created before this fix: their first login
+        // must not be treated as a return from long-term inactivity.
+        if (firstLogin)
+        {
+            ClearStaleNewCharacterRecords(player);
+            if (player->HasAura(9454))
+                player->RemoveAurasDueToSpell(9454);
+            return;
+        }
+
         if (!IsLocked(player))
             return;
 
