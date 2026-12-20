@@ -67,33 +67,6 @@ namespace
         InstanceScript* instance = boss->GetInstanceScript();
         return instance && instance->IsTrackingCombatParticipants(boss);
     }
-
-    // Temporary trace of existing aura ticks, including ticks that were blocked.
-    void LogEncounterExitPeriodic(char const* stage, Unit const* target, Unit const* caster,
-        AuraEffect const* effect, bool blocked)
-    {
-        Player const* player = target ? target->ToPlayer() : nullptr;
-        if (!player || !player->IsAlive() || !player->FindMap() || !player->FindMap()->IsDungeon())
-            return;
-
-        bool const excluded = IsPlayerExcludedFromInstanceCombat(player);
-        bool const feignFlag = player->HasUnitFlag2(UNIT_FLAG2_FEIGN_DEATH);
-        if (!excluded && !feignFlag)
-            return;
-
-        Creature const* creature = caster ? caster->ToCreature() : nullptr;
-        InstanceScript* instance = creature ? creature->GetInstanceScript() : nullptr;
-        TC_LOG_WARN("spells.aura.effect",
-            "[ENCOUNTER_EXIT_TRACE] stage={} map={} instance={} target={} targetGuid={} "
-            "spell={} auraType={} amount={} positive={} blocked={} caster={} casterEntry={} casterTracked={} "
-            "charmerOrOwner={} excluded={} feignAura={} feignFlag={} diedState={}",
-            stage, player->FindMap()->GetId(), player->GetInstanceId(), player->GetName(), player->GetGUID().ToString(),
-            effect->GetId(), static_cast<uint32>(effect->GetAuraType()), effect->GetAmount(),
-            effect->GetSpellInfo()->IsPositive(), blocked, effect->GetCasterGUID().ToString(),
-            caster ? caster->GetEntry() : 0, instance && instance->IsTrackingCombatParticipants(creature),
-            caster ? caster->GetCharmerOrOwnerGUID().ToString() : "none", excluded,
-            player->HasAuraType(SPELL_AURA_FEIGN_DEATH), feignFlag, player->HasUnitState(UNIT_STATE_DIED));
-    }
 }
 
 //
@@ -2297,15 +2270,6 @@ void AuraEffect::HandleFeignDeath(AuraApplication const* aurApp, uint8 mode, boo
         if (Creature* creature = target->ToCreature())
             creature->InitializeReactState();
     }
-
-    if (Player const* player = target->ToPlayer())
-        if (player->FindMap() && player->FindMap()->IsDungeon())
-            TC_LOG_WARN("spells.aura.effect",
-                "[ENCOUNTER_EXIT_TRACE] stage=FEIGN_STATE map={} instance={} target={} targetGuid={} "
-                "spell={} apply={} excluded={} feignAura={} feignFlag={} diedState={}",
-                player->FindMap()->GetId(), player->GetInstanceId(), player->GetName(), player->GetGUID().ToString(),
-                GetId(), apply, IsPlayerExcludedFromInstanceCombat(player), player->HasAuraType(SPELL_AURA_FEIGN_DEATH),
-                player->HasUnitFlag2(UNIT_FLAG2_FEIGN_DEATH), player->HasUnitState(UNIT_STATE_DIED));
 }
 
 void AuraEffect::HandleModUnattackable(AuraApplication const* aurApp, uint8 mode, bool apply) const
@@ -5100,12 +5064,7 @@ void AuraEffect::HandlePeriodicTriggerSpellWithValueAuraTick(Unit* target, Unit*
 
 void AuraEffect::HandlePeriodicDamageAurasTick(Unit* target, Unit* caster) const
 {
-    if (!target->IsAlive())
-        return;
-
-    bool const excluded = IsExcludedBossPeriodicTarget(target, caster, GetSpellInfo());
-    LogEncounterExitPeriodic("PERIODIC_DAMAGE", target, caster, this, excluded);
-    if (excluded)
+    if (!target->IsAlive() || IsExcludedBossPeriodicTarget(target, caster, GetSpellInfo()))
         return;
 
     if (target->HasUnitState(UNIT_STATE_ISOLATED) || target->IsImmunedToDamage(GetSpellInfo()))
@@ -5218,12 +5177,7 @@ void AuraEffect::HandlePeriodicDamageAurasTick(Unit* target, Unit* caster) const
 
 void AuraEffect::HandlePeriodicHealthLeechAuraTick(Unit* target, Unit* caster) const
 {
-    if (!target->IsAlive())
-        return;
-
-    bool const excluded = IsExcludedBossPeriodicTarget(target, caster, GetSpellInfo());
-    LogEncounterExitPeriodic("PERIODIC_LEECH", target, caster, this, excluded);
-    if (excluded)
+    if (!target->IsAlive() || IsExcludedBossPeriodicTarget(target, caster, GetSpellInfo()))
         return;
 
     if (target->HasUnitState(UNIT_STATE_ISOLATED) || target->IsImmunedToDamage(GetSpellInfo()))
