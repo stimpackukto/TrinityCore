@@ -22,6 +22,8 @@
 #include "CellImpl.h"
 #include "Common.h"
 #include "ConditionMgr.h"
+#include "Creature.h"
+#include "CreatureAI.h"
 #include "Containers.h"
 #include "DatabaseEnv.h"
 #include "DBCStores.h"
@@ -71,6 +73,24 @@ extern SpellEffectHandlerFn SpellEffectHandlers[TOTAL_SPELL_EFFECTS];
 // 분노와 룬마력은 서버 내부에서 화면 표시값의 10배 단위로 저장된다.
 namespace
 {
+    // Boss encounter exclusion is independent of threat. Implicit AoE
+    // targeting can otherwise hit players whose Feign Death/Intervention/
+    // Vanish has already removed them from the boss's combat list.
+    bool IsExcludedBossSpellTarget(Unit const* caster, Unit const* target, SpellInfo const* spellInfo)
+    {
+        if (!caster || !target || !spellInfo || spellInfo->IsPositive() ||
+            !caster->GetMap()->IsDungeon())
+            return false;
+
+        Creature const* boss = caster->ToCreature();
+        Player const* player = target->ToPlayer();
+        if (!boss || !player || !IsPlayerExcludedFromInstanceCombat(player))
+            return false;
+
+        InstanceScript* instance = boss->GetInstanceScript();
+        return instance && instance->IsTrackingCombatParticipants(boss);
+    }
+
     bool GetLegacyRuneDemonicCirclePower(Unit const* caster, uint32 spellId, Powers& powerType, int32& powerCost)
     {
         if (!caster || (spellId != 48018 && spellId != 48020))
@@ -2188,6 +2208,11 @@ class ProcReflectDelayed : public BasicEvent
 
 void Spell::AddUnitTarget(Unit* target, uint32 effectMask, bool checkIfValid /*= true*/, bool implicit /*= true*/, Position const* losPosition /*= nullptr*/)
 {
+    // The encounter-exit predicate must also apply to implicit spell
+    // targets, not only the boss's attack and threat lists.
+    if (implicit && IsExcludedBossSpellTarget(m_caster, target, m_spellInfo))
+        return;
+
     for (SpellEffectInfo const& spellEffectInfo : m_spellInfo->GetEffects())
         if (!spellEffectInfo.IsEffect() || !CheckEffectTarget(target, spellEffectInfo, losPosition))
             effectMask &= ~(1 << spellEffectInfo.EffectIndex);
@@ -2831,6 +2856,11 @@ void Spell::CorpseTargetInfo::DoTargetSpellHit(Spell* spell, SpellEffectInfo con
 SpellMissInfo Spell::PreprocessSpellHit(Unit* unit, bool scaleAura, TargetInfo& hitInfo)
 {
     if (!unit)
+        return SPELL_MISS_EVADE;
+
+    // Recheck at impact: the player may have entered Feign Death or another
+    // deliberate encounter-exit state after the AoE target was selected.
+    if (IsExcludedBossSpellTarget(m_caster, unit, m_spellInfo))
         return SPELL_MISS_EVADE;
 
     // Target may have begun evading between launch and hit phases - re-check now
