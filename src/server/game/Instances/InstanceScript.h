@@ -23,6 +23,8 @@
 #include "Duration.h"
 #include <map>
 #include <set>
+#include <unordered_map>
+#include <unordered_set>
 
 #ifdef TRINITY_API_USE_DYNAMIC_LINKING
 #include <memory>
@@ -200,6 +202,14 @@ class TC_GAME_API InstanceScript : public ZoneScript
         // Called when a player successfully leaves the instance.
         virtual void OnPlayerLeave(Player* /*player*/) { }
 
+        // Phase 1: record players who established an actual PvE combat
+        // reference with a creature in this specific instance.
+        // The snapshot distinguishes recorded participation from currently
+        // active combat; it does not decide wipes or reset encounters.
+        void RecordCombatParticipant(Creature const* creature, Player const* player);
+        std::vector<ObjectGuid> GetRecordedCombatParticipants(Creature const* creature) const;
+        std::vector<ObjectGuid> GetActiveCombatParticipants(Creature const* creature) const;
+
         // Handle open / close objects
         // * use HandleGameObject(0, boolen, GO); in OnObjectCreate in instance scripts
         // * use HandleGameObject(GUID, boolen, nullptr); in any other script
@@ -317,6 +327,7 @@ class TC_GAME_API InstanceScript : public ZoneScript
         uint32 completedEncounters; // completed encounter mask, bit indexes are DungeonEncounter.dbc boss numbers, used for packets
         std::vector<InstanceSpawnGroupInfo> const* const _instanceSpawnGroups;
         std::unordered_set<uint32> _activatedAreaTriggers;
+        std::unordered_map<ObjectGuid, std::unordered_set<ObjectGuid>> _encounterCombatParticipants;
 
     #ifdef TRINITY_API_USE_DYNAMIC_LINKING
         // Strong reference to the associated script module
