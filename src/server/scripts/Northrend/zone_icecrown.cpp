@@ -18,6 +18,7 @@
 #include "ScriptMgr.h"
 #include "CombatAI.h"
 #include "Containers.h"
+#include "Log.h"
 #include "MotionMaster.h"
 #include "ObjectAccessor.h"
 #include "ObjectMgr.h"
@@ -2006,8 +2007,14 @@ struct npc_icecrown_horde_infra_green_bomber : public NullCreatureAI
 
     void DamageTaken(Unit* attacker, uint32& damage, DamageEffectType /*damageType*/, SpellInfo const* /*spellInfo*/) override
     {
-        if (_started && !_finished && damage && attacker && attacker != me && me->HealthBelowPct(80) && urand(0, 1))
-            SpreadFire();
+        if (_started && !_finished && attacker && attacker != me)
+        {
+            if (uint32 stacks = me->GetAuraCount(SPELL_HORDE_BOMBER_SHIELD))
+                TC_LOG_INFO("scripts", "HordeBomber hit: entry={} attacker={} remainingDamage={} shield={}", me->GetEntry(), attacker->GetEntry(), damage, stacks);
+
+            if (damage && me->HealthBelowPct(80) && urand(0, 1))
+                SpreadFire();
+        }
     }
 
     void SpreadFire()
@@ -2137,9 +2144,18 @@ struct npc_icecrown_horde_infra_green_bomber : public NullCreatureAI
                         ++fireCount;
 
         if (fireCount)
+        {
+            TC_LOG_INFO("scripts", "HordeBomber burn: entry={} fires={} damage={} shield={}", me->GetEntry(), fireCount, 3000 * fireCount, me->GetAuraCount(SPELL_HORDE_BOMBER_SHIELD));
             Unit::DealDamage(me, me, 3000 * fireCount, nullptr, DIRECT_DAMAGE, SPELL_SCHOOL_MASK_FIRE);
+        }
         else
+        {
+            if (Vehicle* kit = me->GetVehicleKit())
+                if (Unit* engineering = kit->GetPassenger(HORDE_BOMBER_SEAT_ENGINEERING))
+                    engineering->RemoveAurasDueToSpell(SPELL_HORDE_BOMBER_BURNING);
+
             me->ModifyHealth(2000);
+        }
 
         if (!_finished)
             _events.ScheduleEvent(EVENT_HORDE_BOMBER_CHECK_DAMAGE, 4s);
@@ -2280,6 +2296,7 @@ class spell_icecrown_horde_bomber_shield : public AuraScript
         }
 
         absorbAmount = CalculatePct(damageInfo.GetDamage(), shield->GetStackAmount() / 2);
+        TC_LOG_INFO("scripts", "HordeBomber absorb: entry={} target={} stacks={} incoming={} absorbed={}", bomber->GetEntry(), GetTarget()->GetEntry(), uint32(shield->GetStackAmount()), damageInfo.GetDamage(), absorbAmount);
         shield->ModStackAmount(-1);
     }
 
@@ -2303,9 +2320,15 @@ class spell_icecrown_horde_bomber_fight_fire : public SpellScript
     void FightFire(SpellEffIndex effIndex)
     {
         Unit* caster = GetCaster();
-        Unit* bomber = GetHordeInfraGreenBomber(caster->GetVehicleBase());
+        Unit* bomber = GetHordeInfraGreenBomber(caster);
+        if (!bomber)
+            bomber = GetHordeInfraGreenBomber(caster->GetVehicleBase());
+
         if (!bomber || !bomber->GetVehicleKit())
+        {
+            TC_LOG_INFO("scripts", "HordeBomber extinguish: no bomber found for caster={}", caster->GetEntry());
             return;
+        }
 
         PreventHitDefaultEffect(effIndex);
         Vehicle* kit = bomber->GetVehicleKit();
@@ -2329,7 +2352,10 @@ class spell_icecrown_horde_bomber_fight_fire : public SpellScript
                 }
 
         if (!fireCount)
-            caster->RemoveAurasDueToSpell(SPELL_HORDE_BOMBER_BURNING);
+            if (Unit* engineering = kit->GetPassenger(HORDE_BOMBER_SEAT_ENGINEERING))
+                engineering->RemoveAurasDueToSpell(SPELL_HORDE_BOMBER_BURNING);
+
+        TC_LOG_INFO("scripts", "HordeBomber extinguish: entry={} attempted={} remaining={}", bomber->GetEntry(), attempted, uint32(fireCount));
     }
 
     void Register() override
