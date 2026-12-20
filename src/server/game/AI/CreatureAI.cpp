@@ -76,11 +76,6 @@ namespace
         if (player->HasAuraType(SPELL_AURA_FEIGN_DEATH))
             return true;
 
-        // Stealth is an explicit encounter-exit state on this server.
-        // Apply the same rule to actual target selection, not just wipe counts.
-        if (player->HasAuraType(SPELL_AURA_MOD_STEALTH))
-            return true;
-
         // Divine Intervention target aura.
         if (player->HasAura(SPELL_DIVINE_INTERVENTION_AURA))
             return true;
@@ -389,6 +384,23 @@ bool CreatureAI::DelayInstanceNoHostilesEvade()
     // completed Invisibility, Shadowmeld) must not keep the boss active.
     if (!HasInstanceCombatParticipant(true))
         return false;
+
+    // Boss-applied mind control is NOT a voluntary encounter exit.
+    // A controlled participant remains part of the encounter even when the
+    // boss temporarily has no attackable hostile target. Keep the encounter
+    // alive for the duration of the control, rather than treating it like
+    // Feign Death / Vanish / Divine Intervention.
+    for (MapReference const& ref : me->GetMap()->GetPlayers())
+    {
+        Player* player = ref.GetSource();
+        if (player && player->IsInWorld() && player->IsAlive() && !player->IsGameMaster()
+            && _instanceCombatParticipants.count(player->GetGUID())
+            && !IsPlayerExcludedFromInstanceWipe(player) && player->IsCharmed())
+        {
+            _instanceNoHostilesSince = {};
+            return true;
+        }
+    }
 
     auto const now = std::chrono::steady_clock::now();
     if (_instanceNoHostilesSince == std::chrono::steady_clock::time_point{})
