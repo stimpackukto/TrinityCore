@@ -207,6 +207,7 @@ class TC_GAME_API InstanceScript : public ZoneScript
         // The snapshot distinguishes recorded participation from currently
         // active combat; it does not decide wipes or reset encounters.
         void RecordCombatParticipant(Creature const* creature, Player const* player);
+        void ClearCombatParticipants(Creature const* creature);
         std::vector<ObjectGuid> GetRecordedCombatParticipants(Creature const* creature) const;
         std::vector<ObjectGuid> GetActiveCombatParticipants(Creature const* creature) const;
 
