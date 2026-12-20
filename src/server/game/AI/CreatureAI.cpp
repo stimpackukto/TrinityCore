@@ -44,6 +44,7 @@
 #include "TemporarySummon.h"
 #include "Vehicle.h"
 #include "World.h"
+#include <algorithm>
 
 AISpellInfoType* UnitAI::AISpellInfo;
 AISpellInfoType* GetAISpellInfo(uint32 i) { return &UnitAI::AISpellInfo[i]; }
@@ -277,8 +278,12 @@ void CreatureAI::JustEnteredCombat(Unit* who)
 
 void CreatureAI::EnterEvadeMode(EvadeReason why)
 {
-    if (why == EVADE_REASON_NO_HOSTILES && DelayInstanceNoHostilesEvade())
-        return;
+    // An unavailable attack target is not a wipe while a registered
+    // encounter participant remains alive without an explicit exit effect.
+    if (why == EVADE_REASON_NO_HOSTILES && me->GetMap()->IsDungeon())
+        if (InstanceScript* instance = me->GetInstanceScript())
+            if (instance->IsTrackingCombatParticipants(me) && HasEligibleInstanceCombatParticipant())
+                return;
 
     if (!_EnterEvadeMode(why))
         return;
@@ -304,111 +309,50 @@ void CreatureAI::EnterEvadeMode(EvadeReason why)
     Reset();
 }
 
-// Only the players who actually engaged this creature inside this instance
-// are considered encounter participants. Players elsewhere in a raid group
-// never enter this set.
-void CreatureAI::RefreshInstanceCombatParticipants()
-{
-    if (!me->GetMap()->IsDungeon() || (!me->IsDungeonBoss() &&
-        !(me->GetInstanceScript() && me->GetInstanceScript()->IsEncounterInProgress())))
-        return;
-
-    for (MapReference const& ref : me->GetMap()->GetPlayers())
-    {
-        Player* player = ref.GetSource();
-        if (!player || !player->IsInWorld() || player->IsGameMaster() || !player->IsAlive())
-            continue;
-
-        // Do not enroll nearby spectators merely because the instance contains them.
-        if (me->GetThreatManager().IsThreatenedBy(player, true) ||
-            (me->GetVictim() && me->GetVictim()->GetGUID() == player->GetGUID()))
-            _instanceCombatParticipants.insert(player->GetGUID());
-    }
-}
-
-// Explicit encounter-exit effects must remove players from the real attack
-// and threat lists too. A player merely being counted as absent for wipe
-// detection is not sufficient.
+// The encounter roster is captured at boss engage by InstanceScript.
+// Keep deliberate exit effects off the attack/threat list without removing
+// their historical participant registration.
 void CreatureAI::RemoveExcludedInstanceCombatTargets()
 {
-    if (!me->GetMap()->IsDungeon() || _instanceCombatParticipants.empty())
+    InstanceScript* instance = me->GetInstanceScript();
+    if (!instance || !instance->IsTrackingCombatParticipants(me))
         return;
 
+    std::vector<ObjectGuid> const participants = instance->GetRecordedCombatParticipants(me);
     for (MapReference const& ref : me->GetMap()->GetPlayers())
     {
         Player* player = ref.GetSource();
-        if (!player || !_instanceCombatParticipants.count(player->GetGUID()))
+        if (!player || std::find(participants.begin(), participants.end(), player->GetGUID()) == participants.end())
             continue;
 
-        if (!player->IsAlive() || !player->IsInWorld() || IsPlayerExcludedFromInstanceWipe(player))
+        if (!player->IsAlive() || IsPlayerExcludedFromInstanceWipe(player))
         {
-            // Drop both threat and current attack target for this creature.
             if (me->GetVictim() == player)
                 me->AttackStop();
-
             if (me->GetThreatManager().IsThreatenedBy(player, true))
                 me->GetThreatManager().ClearThreat(player);
         }
     }
 }
 
-bool CreatureAI::HasInstanceCombatParticipant(bool requireEligible) const
+bool CreatureAI::HasEligibleInstanceCombatParticipant() const
 {
-    if (!me->GetMap()->IsDungeon())
+    InstanceScript* instance = me->GetInstanceScript();
+    if (!instance || !instance->IsTrackingCombatParticipants(me))
         return false;
 
+    std::vector<ObjectGuid> const participants = instance->GetRecordedCombatParticipants(me);
     for (MapReference const& ref : me->GetMap()->GetPlayers())
     {
         Player* player = ref.GetSource();
         if (!player || !player->IsInWorld() || player->IsGameMaster() || !player->IsAlive())
             continue;
-
-        if (!_instanceCombatParticipants.count(player->GetGUID()))
+        if (std::find(participants.begin(), participants.end(), player->GetGUID()) == participants.end())
             continue;
-
-        if (requireEligible && IsPlayerExcludedFromInstanceWipe(player))
-            continue;
-
-        return true;
-    }
-
-    return false;
-}
-
-bool CreatureAI::DelayInstanceNoHostilesEvade()
-{
-    if (!me->GetMap()->IsDungeon() || _instanceCombatParticipants.empty())
-        return false;
-
-    // True encounter exit (death, Feign Death, Divine Intervention, Vanish,
-    // completed Invisibility, Shadowmeld) must not keep the boss active.
-    if (!HasInstanceCombatParticipant(true))
-        return false;
-
-    // Boss-applied mind control is NOT a voluntary encounter exit.
-    // A controlled participant remains part of the encounter even when the
-    // boss temporarily has no attackable hostile target. Keep the encounter
-    // alive for the duration of the control, rather than treating it like
-    // Feign Death / Vanish / Divine Intervention.
-    for (MapReference const& ref : me->GetMap()->GetPlayers())
-    {
-        Player* player = ref.GetSource();
-        if (player && player->IsInWorld() && player->IsAlive() && !player->IsGameMaster()
-            && _instanceCombatParticipants.count(player->GetGUID())
-            && !IsPlayerExcludedFromInstanceWipe(player) && player->IsCharmed())
-        {
-            _instanceNoHostilesSince = {};
+        if (!IsPlayerExcludedFromInstanceWipe(player))
             return true;
-        }
     }
-
-    auto const now = std::chrono::steady_clock::now();
-    if (_instanceNoHostilesSince == std::chrono::steady_clock::time_point{})
-        _instanceNoHostilesSince = now;
-
-    // Briefly preserve the encounter if a mechanic temporarily removes all
-    // valid hostile targets. Do not prevent normal resets indefinitely.
-    return now - _instanceNoHostilesSince < std::chrono::seconds(4);
+    return false;
 }
 
 bool CreatureAI::UpdateVictim()
@@ -422,15 +366,19 @@ bool CreatureAI::UpdateVictim()
         return false;
     }
 
-    RefreshInstanceCombatParticipants();
-    RemoveExcludedInstanceCombatTargets();
-
-    // Do not let pets/guardians sustain an encounter when all actual players
-    // who fought this creature are dead or explicitly out of combat.
-    if (!_instanceCombatParticipants.empty() && !HasInstanceCombatParticipant(true))
+    // Only boss fights with a captured Area ID roster use this wipe rule.
+    // Neither remote raid members nor spectators in other Areas count.
+    if (InstanceScript* instance = me->GetInstanceScript())
     {
-        EnterEvadeMode(EVADE_REASON_NO_HOSTILES);
-        return false;
+        if (instance->IsTrackingCombatParticipants(me))
+        {
+            RemoveExcludedInstanceCombatTargets();
+            if (!HasEligibleInstanceCombatParticipant())
+            {
+                EnterEvadeMode(EVADE_REASON_NO_HOSTILES);
+                return false;
+            }
+        }
     }
 
     if (!me->HasReactState(REACT_PASSIVE))
@@ -438,9 +386,6 @@ bool CreatureAI::UpdateVictim()
         if (Unit* victim = me->SelectVictim())
             if (victim != me->GetVictim())
                 AttackStart(victim);
-
-        if (me->GetVictim())
-            _instanceNoHostilesSince = {};
 
         return me->GetVictim() != nullptr;
     }
@@ -463,15 +408,6 @@ void CreatureAI::EngagementStart(Unit* who)
         return;
     }
     _isEngaged = true;
-    _instanceCombatParticipants.clear();
-    _instanceNoHostilesSince = {};
-
-    if (me->GetMap()->IsDungeon() && who)
-    {
-        Player* player = who->GetCharmerOrOwnerPlayerOrPlayerItself();
-        if (player && player->GetMap() == me->GetMap() && !player->IsGameMaster())
-            _instanceCombatParticipants.insert(player->GetGUID());
-    }
 
     me->AtEngage(who);
 }
@@ -484,11 +420,8 @@ void CreatureAI::EngagementOver()
         return;
     }
     _isEngaged = false;
-    _instanceCombatParticipants.clear();
-    _instanceNoHostilesSince = {};
 
-    // Phase 1: discard the just-ended combat's participant roster.
-    // This has no effect on target selection or wipe decisions.
+    // The next attempt captures a fresh Area ID roster.
     if (InstanceScript* instance = me->GetInstanceScript())
         instance->ClearCombatParticipants(me);
 
