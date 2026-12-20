@@ -25,6 +25,10 @@
 #include "QuestDef.h"
 #include "UnitAI.h"
 
+// Shared encounter-exit predicate for boss targeting and charmed-player AI.
+class Player;
+TC_GAME_API bool IsPlayerExcludedFromInstanceCombat(Player const* player);
+
 class AreaBoundary;
 class AuraApplication;
 class Creature;
