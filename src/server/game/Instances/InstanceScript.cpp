@@ -20,6 +20,7 @@
 #include "Creature.h"
 #include "CreatureAI.h"
 #include "CreatureAIImpl.h"
+#include "CombatManager.h"
 #include "DatabaseEnv.h"
 #include "DBCStructure.h"
 #include "GameObject.h"
@@ -87,8 +88,79 @@ void InstanceScript::OnCreatureCreate(Creature* creature)
 
 void InstanceScript::OnCreatureRemove(Creature* creature)
 {
+    _encounterCombatParticipants.erase(creature->GetGUID());
     AddObject(creature, false);
     AddMinion(creature, false);
+}
+
+// A participant is registered only after a real PvE combat relation has
+// been established, never from raid/group membership alone.
+void InstanceScript::RecordCombatParticipant(Creature const* creature, Player const* player)
+{
+    if (!creature || !player || creature->GetMap() != instance ||
+        player->GetMap() != instance || !player->IsInWorld() || player->IsGameMaster())
+        return;
+
+    _encounterCombatParticipants[creature->GetGUID()].insert(player->GetGUID());
+}
+
+// Only players still physically present in this instance are returned.
+// This is historical participation, not a wipe decision.
+std::vector<ObjectGuid> InstanceScript::GetRecordedCombatParticipants(Creature const* creature) const
+{
+    std::vector<ObjectGuid> result;
+    if (!creature || creature->GetMap() != instance)
+        return result;
+
+    auto const participants = _encounterCombatParticipants.find(creature->GetGUID());
+    if (participants == _encounterCombatParticipants.end())
+        return result;
+
+    for (MapReference const& ref : instance->GetPlayers())
+    {
+        Player* player = ref.GetSource();
+        if (player && player->IsInWorld() && participants->second.count(player->GetGUID()))
+            result.push_back(player->GetGUID());
+    }
+
+    return result;
+}
+
+// The live list is based on unsuppressed CombatReference relations, not
+// threat, a temporary target, or the number of members in the raid.
+std::vector<ObjectGuid> InstanceScript::GetActiveCombatParticipants(Creature const* creature) const
+{
+    std::vector<ObjectGuid> result;
+    if (!creature || creature->GetMap() != instance)
+        return result;
+
+    auto const participants = _encounterCombatParticipants.find(creature->GetGUID());
+    if (participants == _encounterCombatParticipants.end())
+        return result;
+
+    std::unordered_set<ObjectGuid> activeGuids;
+    for (auto const& pair : creature->GetCombatManager().GetPvECombatRefs())
+    {
+        CombatReference const* combatRef = pair.second;
+        Unit* opponent = combatRef->GetOther(creature);
+        if (combatRef->IsSuppressedFor(opponent) || combatRef->IsSuppressedFor(creature))
+            continue;
+
+        Player* player = opponent->GetCharmerOrOwnerPlayerOrPlayerItself();
+        if (player && player->IsInWorld() && player->IsAlive() &&
+            player->GetMap() == instance && !player->IsGameMaster() &&
+            participants->second.count(player->GetGUID()))
+            activeGuids.insert(player->GetGUID());
+    }
+
+    for (MapReference const& ref : instance->GetPlayers())
+    {
+        Player* player = ref.GetSource();
+        if (player && activeGuids.count(player->GetGUID()))
+            result.push_back(player->GetGUID());
+    }
+
+    return result;
 }
 
 void InstanceScript::OnGameObjectCreate(GameObject* go)
