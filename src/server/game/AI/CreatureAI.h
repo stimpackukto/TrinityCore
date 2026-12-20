@@ -23,6 +23,8 @@
 #include "Optional.h"
 #include "QuestDef.h"
 #include "UnitAI.h"
+#include <chrono>
+#include <unordered_set>
 
 class AreaBoundary;
 class AuraApplication;
@@ -82,6 +84,9 @@ class TC_GAME_API CreatureAI : public UnitAI
         Creature* const me;
 
         bool UpdateVictim();
+        void RefreshInstanceCombatParticipants();
+        bool HasInstanceCombatParticipant(bool requireEligible) const;
+        bool DelayInstanceNoHostilesEvade();
 
         Creature* DoSummon(uint32 entry, Position const& pos, Milliseconds despawnTime = 30s, TempSummonType summonType = TEMPSUMMON_CORPSE_TIMED_DESPAWN);
         Creature* DoSummon(uint32 entry, WorldObject* obj, float radius = 5.0f, Milliseconds despawnTime = 30s, TempSummonType summonType = TEMPSUMMON_CORPSE_TIMED_DESPAWN);
@@ -272,6 +277,9 @@ class TC_GAME_API CreatureAI : public UnitAI
         void OnOwnerCombatInteraction(Unit* target);
 
         bool _isEngaged;
+        // Actual encounter participants only (never the entire raid roster).
+        std::unordered_set<ObjectGuid> _instanceCombatParticipants;
+        std::chrono::steady_clock::time_point _instanceNoHostilesSince{};
         bool _moveInLOSLocked;
 };
 
