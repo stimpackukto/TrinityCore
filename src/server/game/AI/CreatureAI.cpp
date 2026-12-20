@@ -76,6 +76,11 @@ namespace
         if (player->HasAuraType(SPELL_AURA_FEIGN_DEATH))
             return true;
 
+        // Stealth is an explicit encounter-exit state on this server.
+        // Apply the same rule to actual target selection, not just wipe counts.
+        if (player->HasAuraType(SPELL_AURA_MOD_STEALTH))
+            return true;
+
         // Divine Intervention target aura.
         if (player->HasAura(SPELL_DIVINE_INTERVENTION_AURA))
             return true;
@@ -326,6 +331,32 @@ void CreatureAI::RefreshInstanceCombatParticipants()
     }
 }
 
+// Explicit encounter-exit effects must remove players from the real attack
+// and threat lists too. A player merely being counted as absent for wipe
+// detection is not sufficient.
+void CreatureAI::RemoveExcludedInstanceCombatTargets()
+{
+    if (!me->GetMap()->IsDungeon() || _instanceCombatParticipants.empty())
+        return;
+
+    for (MapReference const& ref : me->GetMap()->GetPlayers())
+    {
+        Player* player = ref.GetSource();
+        if (!player || !_instanceCombatParticipants.count(player->GetGUID()))
+            continue;
+
+        if (!player->IsAlive() || !player->IsInWorld() || IsPlayerExcludedFromInstanceWipe(player))
+        {
+            // Drop both threat and current attack target for this creature.
+            if (me->GetVictim() == player)
+                me->AttackStop();
+
+            if (me->GetThreatManager().IsThreatenedBy(player, true))
+                me->GetThreatManager().ClearThreat(player);
+        }
+    }
+}
+
 bool CreatureAI::HasInstanceCombatParticipant(bool requireEligible) const
 {
     if (!me->GetMap()->IsDungeon())
@@ -380,6 +411,7 @@ bool CreatureAI::UpdateVictim()
     }
 
     RefreshInstanceCombatParticipants();
+    RemoveExcludedInstanceCombatTargets();
 
     // Do not let pets/guardians sustain an encounter when all actual players
     // who fought this creature are dead or explicitly out of combat.
