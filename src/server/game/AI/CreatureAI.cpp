@@ -16,17 +16,13 @@
  */
 
 /*
- * Custom Update - 2026-07-29
- *
- * Server-wide instance wipe detection
- *
- * - Detects a wipe for every dungeon and raid encounter that uses CreatureAI::UpdateVictim().
- * - Counts every living non-GM player in the instance, regardless of combat participation.
- * - Excludes only explicit encounter-exit effects: Feign Death, Divine Intervention,
- *   Vanish, Invisibility, and Shadowmeld.
- * - Resets the encounter immediately even when a pet, guardian, or vehicle remains targeted.
- * - Does not affect outdoor creatures, battlegrounds, arenas, or instances without an
- *   encounter currently marked IN_PROGRESS.
+ * Instance encounter participant tracking:
+ * - Count players who actually enter the creature's threat/combat list,
+ *   never remote raid members or spectators.
+ * - Exclude death, Feign Death, Divine Intervention, Vanish,
+ *   completed Invisibility and Shadowmeld from encounter survivors.
+ * - Allow a short target-loss grace period for encounter mechanics
+ *   without overriding real wipe or non-hostile disengagement rules.
  */
 
 #include "CreatureAI.h"
