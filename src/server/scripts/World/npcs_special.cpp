@@ -708,6 +708,14 @@ public:
             Patients.remove(soldier->GetGUID());
             ++PatientSavedCount;
 
+            // All three patient severities share one quest objective per faction.
+            uint32 creditEntry = me->GetEntry() == DOCTOR_ALLIANCE ? AllianceSoldierId[0] : HordeSoldierId[0];
+            uint32 questId = me->GetEntry() == DOCTOR_ALLIANCE ? 6624 : 6622;
+            if (Quest const* quest = sObjectMgr->GetQuestTemplate(questId))
+                if (player->GetQuestStatus(questId) == QUEST_STATUS_INCOMPLETE &&
+                    quest->RequiredNpcOrGo[0] == int32(creditEntry) && quest->RequiredNpcOrGoCount[0] == 15)
+                    player->TalkedToCreature(creditEntry, ObjectGuid::Empty);
+
             if (PatientSavedCount == 15)
             {
                 if (player->GetQuestStatus(6624) == QUEST_STATUS_INCOMPLETE)
