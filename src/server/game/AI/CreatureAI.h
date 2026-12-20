@@ -84,6 +84,7 @@ class TC_GAME_API CreatureAI : public UnitAI
 
         bool UpdateVictim();
         void RemoveExcludedInstanceCombatTargets();
+        void SyncInstanceCombatTargets();
         bool HasEligibleInstanceCombatParticipant() const;
 
         Creature* DoSummon(uint32 entry, Position const& pos, Milliseconds despawnTime = 30s, TempSummonType summonType = TEMPSUMMON_CORPSE_TIMED_DESPAWN);
