@@ -20,6 +20,8 @@
 #include "Creature.h"
 #include "Unit.h"
 #include "CreatureAI.h"
+#include "InstanceScript.h"
+#include "Map.h"
 #include "Player.h"
 
 /*static*/ bool CombatManager::CanBeginCombat(Unit const* a, Unit const* b)
@@ -48,6 +50,27 @@
     // ... both units must be allowed to enter combat
     if (a->IsCombatDisallowed() || b->IsCombatDisallowed())
         return false;
+
+    // Do not recreate combat links to a player deliberately excluded from
+    // an active instance boss encounter (Feign Death, Vanish, etc.).
+    // This is checked at reference creation so charm removal or a combat
+    // pulse cannot re-add that target between AI updates.
+    if (a->GetMap()->IsDungeon())
+    {
+        Creature const* creature = a->ToCreature();
+        Player const* player = b->ToPlayer();
+        if (!creature)
+        {
+            creature = b->ToCreature();
+            player = a->ToPlayer();
+        }
+
+        if (creature && player && IsPlayerExcludedFromInstanceCombat(player))
+            if (InstanceScript* instance = creature->GetInstanceScript())
+                if (instance->IsTrackingCombatParticipants(creature))
+                    return false;
+    }
+
     if (a->IsFriendlyTo(b) || b->IsFriendlyTo(a))
         return false;
     Player const* playerA = a->GetCharmerOrOwnerPlayerOrPlayerItself();
