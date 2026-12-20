@@ -2265,11 +2265,22 @@ class spell_icecrown_horde_bomber_shield : public AuraScript
 
     void Absorb(AuraEffect* /*aurEff*/, DamageInfo& damageInfo, uint32& absorbAmount)
     {
-        if (!GetHordeInfraGreenBomber(GetTarget()))
+        Unit* bomber = GetHordeInfraGreenBomber(GetTarget());
+        if (!bomber)
             return;
 
-        absorbAmount = CalculatePct(damageInfo.GetDamage(), GetStackAmount() / 2);
-        ModStackAmount(-1);
+        // The stations mirror the parent bomber's shield for the rider UI.
+        // All absorbed hits must consume the same authoritative stack pool.
+        Aura* shield = bomber->GetAura(SPELL_HORDE_BOMBER_SHIELD);
+        if (!shield)
+        {
+            // A station may still display the previous stack count until CheckRider.
+            absorbAmount = 0;
+            return;
+        }
+
+        absorbAmount = CalculatePct(damageInfo.GetDamage(), shield->GetStackAmount() / 2);
+        shield->ModStackAmount(-1);
     }
 
     void Register() override
