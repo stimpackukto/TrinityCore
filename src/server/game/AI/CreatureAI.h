@@ -86,6 +86,7 @@ class TC_GAME_API CreatureAI : public UnitAI
 
         bool UpdateVictim();
         void RefreshInstanceCombatParticipants();
+        void RemoveExcludedInstanceCombatTargets();
         bool HasInstanceCombatParticipant(bool requireEligible) const;
         bool DelayInstanceNoHostilesEvade();
 
