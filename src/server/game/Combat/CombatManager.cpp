@@ -20,8 +20,6 @@
 #include "Creature.h"
 #include "Unit.h"
 #include "CreatureAI.h"
-#include "InstanceScript.h"
-#include "Map.h"
 #include "Player.h"
 
 /*static*/ bool CombatManager::CanBeginCombat(Unit const* a, Unit const* b)
@@ -219,27 +217,6 @@ bool CombatManager::SetInCombatWith(Unit* who, bool addSecondUnitSuppressed)
     // ...and insert it into both managers
     PutReference(who->GetGUID(), ref);
     who->GetCombatManager().PutReference(_owner->GetGUID(), ref);
-
-    // Phase 1: register actual in-instance PvE participation at the
-    // authoritative combat-reference creation point. This only records
-    // participants; it does not alter combat, threat, or wipe handling.
-    if (!ref->_isPvP && _owner->GetMap()->IsDungeon())
-    {
-        Creature* creature = _owner->ToCreature();
-        Unit* other = who;
-        if (!creature)
-        {
-            creature = who->ToCreature();
-            other = _owner;
-        }
-
-        if (creature)
-        {
-            if (Player* player = other->GetCharmerOrOwnerPlayerOrPlayerItself())
-                if (InstanceScript* instance = creature->GetInstanceScript())
-                    instance->RecordCombatParticipant(creature, player);
-        }
-    }
 
     // now, sequencing is important - first we update the combat state, which will set both units in combat and do non-AI combat start stuff
     bool const needSelfAI  = UpdateOwnerCombatState();
