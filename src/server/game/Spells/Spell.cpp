@@ -92,43 +92,6 @@ namespace
         return instance && instance->IsTrackingCombatParticipants(boss);
     }
 
-    // Temporary diagnostics: distinguish actual and original spell casters
-    // when a player has deliberately left an instance encounter.
-    bool IsTrackedEncounterSpellCaster(WorldObject const* caster)
-    {
-        Creature const* creature = caster ? caster->ToCreature() : nullptr;
-        InstanceScript* instance = creature ? creature->GetInstanceScript() : nullptr;
-        return instance && instance->IsTrackingCombatParticipants(creature);
-    }
-
-    void LogEncounterExitSpell(char const* stage, WorldObject const* caster, Unit const* originalCaster,
-        ObjectGuid const& originalCasterGUID, Unit const* target, SpellInfo const* spellInfo,
-        SpellInfo const* triggeredByAura, uint32 effectMask, bool blocked)
-    {
-        Player const* player = target ? target->ToPlayer() : nullptr;
-        if (!player || !player->IsAlive() || !player->FindMap() || !player->FindMap()->IsDungeon())
-            return;
-
-        bool const excluded = IsPlayerExcludedFromInstanceCombat(player);
-        bool const feignFlag = player->HasUnitFlag2(UNIT_FLAG2_FEIGN_DEATH);
-        if (!excluded && !feignFlag)
-            return;
-
-        Unit const* unitCaster = caster ? caster->ToUnit() : nullptr;
-        TC_LOG_WARN("spells",
-            "[ENCOUNTER_EXIT_TRACE] stage={} map={} instance={} target={} targetGuid={} "
-            "spell={} effects={} positive={} blocked={} caster={} casterEntry={} casterTracked={} "
-            "originalCaster={} originalEntry={} originalTracked={} charmerOrOwner={} triggerAura={} "
-            "excluded={} feignAura={} feignFlag={} diedState={}",
-            stage, player->FindMap()->GetId(), player->GetInstanceId(), player->GetName(), player->GetGUID().ToString(),
-            spellInfo->Id, effectMask, spellInfo->IsPositive(), blocked,
-            caster ? caster->GetGUID().ToString() : "none", caster ? caster->GetEntry() : 0,
-            IsTrackedEncounterSpellCaster(caster), originalCasterGUID.ToString(), originalCaster ? originalCaster->GetEntry() : 0,
-            IsTrackedEncounterSpellCaster(originalCaster),
-            unitCaster ? unitCaster->GetCharmerOrOwnerGUID().ToString() : "none", triggeredByAura ? triggeredByAura->Id : 0,
-            excluded, player->HasAuraType(SPELL_AURA_FEIGN_DEATH), feignFlag, player->HasUnitState(UNIT_STATE_DIED));
-    }
-
     bool GetLegacyRuneDemonicCirclePower(Unit const* caster, uint32 spellId, Powers& powerType, int32& powerCost)
     {
         if (!caster || (spellId != 48018 && spellId != 48020))
@@ -2248,10 +2211,7 @@ void Spell::AddUnitTarget(Unit* target, uint32 effectMask, bool checkIfValid /*=
 {
     // The encounter-exit predicate must also apply to implicit spell
     // targets, not only the boss's attack and threat lists.
-    bool const excluded = implicit && IsExcludedBossSpellTarget(m_caster, target, m_spellInfo);
-    LogEncounterExitSpell(implicit ? "TARGET_IMPLICIT" : "TARGET_EXPLICIT", m_caster, m_originalCaster,
-        m_originalCasterGUID, target, m_spellInfo, m_triggeredByAuraSpell, effectMask, excluded);
-    if (excluded)
+    if (implicit && IsExcludedBossSpellTarget(m_caster, target, m_spellInfo))
         return;
 
     for (SpellEffectInfo const& spellEffectInfo : m_spellInfo->GetEffects())
@@ -2901,10 +2861,7 @@ SpellMissInfo Spell::PreprocessSpellHit(Unit* unit, bool scaleAura, TargetInfo& 
 
     // Recheck at impact: the player may have entered Feign Death or another
     // deliberate encounter-exit state after the AoE target was selected.
-    bool const excluded = IsExcludedBossSpellTarget(m_caster, unit, m_spellInfo);
-    LogEncounterExitSpell("HIT_CHECK", m_caster, m_originalCaster, m_originalCasterGUID,
-        unit, m_spellInfo, m_triggeredByAuraSpell, hitInfo.EffectMask, excluded);
-    if (excluded)
+    if (IsExcludedBossSpellTarget(m_caster, unit, m_spellInfo))
         return SPELL_MISS_EVADE;
 
     // Target may have begun evading between launch and hit phases - re-check now
