@@ -772,6 +772,7 @@ void BossAI::_JustEngagedWith(Unit* who)
             Player* player = ref.GetSource();
             if (!player || !player->IsAlive() || !player->IsInWorld() ||
                 std::find(participants.begin(), participants.end(), player->GetGUID()) == participants.end() ||
+                IsPlayerExcludedFromInstanceCombat(player) ||
                 !CombatManager::CanBeginCombat(me, player))
                 continue;
 
