@@ -1756,7 +1756,7 @@ Unit* GetHordeInfraGreenBomber(Unit* unit)
 // Only grant the missing combat-phase bit; never replace a player's existing phases.
 struct HordeBomberPhaseState
 {
-    void Apply(Player* player, Unit* bomber)
+    void Apply(Player* player, Unit* bomber, bool forceClientSync = false)
     {
         if (!Active)
             return;
@@ -1782,9 +1782,10 @@ struct HordeBomberPhaseState
         if (currentMask != combatMask)
         {
             player->SetPhaseMask(combatMask, true);
-            if (player->GetSession())
-                player->GetSession()->SendSetPhaseShift(combatMask);
         }
+
+        if ((forceClientSync || currentMask != combatMask) && player->GetSession())
+            player->GetSession()->SendSetPhaseShift(combatMask);
     }
 
     void Restore(Player* player)
@@ -1844,7 +1845,13 @@ public:
         }
 
         if (_player->IsInWorld())
-            _state->Restore(_player);
+        {
+            Unit* currentBomber = GetHordeInfraGreenBomber(_player->GetVehicleBase());
+            if (currentBomber && currentBomber->GetGUID() != _bomberGuid)
+                _state->Active = false;
+            else
+                _state->Restore(_player);
+        }
         else
             _state->Active = false;
 
@@ -1974,7 +1981,13 @@ struct npc_icecrown_horde_infra_green_bomber : public NullCreatureAI
             }
 
             if (_phaseState)
-                _phaseState->Restore(owner);
+            {
+                Unit* currentBomber = GetHordeInfraGreenBomber(owner->GetVehicleBase());
+                if (currentBomber && currentBomber != me)
+                    _phaseState->Active = false;
+                else
+                    _phaseState->Restore(owner);
+            }
         }
 
         me->DespawnOrUnsummon(1ms);
@@ -2021,14 +2034,15 @@ struct npc_icecrown_horde_infra_green_bomber : public NullCreatureAI
 
     void EnsureCombatPhase(Player* owner)
     {
-        if (!_phaseState || !_phaseState->Active)
+        bool const newState = !_phaseState || !_phaseState->Active;
+        if (newState)
         {
             _phaseState = std::make_shared<HordeBomberPhaseState>();
             owner->m_Events.AddEventAtOffset(new HordeBomberPhaseEvent(owner, me->GetGUID(), _phaseState), 1s);
         }
 
         // Resurrection, zone phasing and cancelled player events must not leave a live sortie in phase 1.
-        _phaseState->Apply(owner, me);
+        _phaseState->Apply(owner, me, newState);
     }
 
     void TryBoard()
