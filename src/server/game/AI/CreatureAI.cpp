@@ -102,44 +102,7 @@ namespace
         return false;
     }
 
-    bool IsInstanceEncounterWipe(Creature* creature)
-    {
-        if (!creature || !creature->IsEngaged())
-            return false;
 
-        Map* map = creature->GetMap();
-        if (!map || !map->IsDungeon())
-            return false;
-
-        InstanceScript* instanceScript = creature->GetInstanceScript();
-        if (!instanceScript || !instanceScript->IsEncounterInProgress())
-            return false;
-
-        for (MapReference const& ref : map->GetPlayers())
-        {
-            Player* player = ref.GetSource();
-            if (!player)
-                continue;
-
-            if (!player->IsInWorld())
-                continue;
-
-            if (player->IsGameMaster())
-                continue;
-
-            if (!player->IsAlive())
-                continue;
-
-            if (IsPlayerExcludedFromInstanceWipe(player))
-                continue;
-
-            // Combat participation is intentionally not checked. Any living player
-            // without an explicit encounter-exit effect prevents a wipe.
-            return false;
-        }
-
-        return true;
-    }
 }
 
 CreatureAI::CreatureAI(Creature* creature) : UnitAI(creature), me(creature), _boundary(nullptr), _negateBoundary(false), _isEngaged(false), _moveInLOSLocked(false)
@@ -318,6 +281,9 @@ void CreatureAI::JustEnteredCombat(Unit* who)
 
 void CreatureAI::EnterEvadeMode(EvadeReason why)
 {
+    if (why == EVADE_REASON_NO_HOSTILES && DelayInstanceNoHostilesEvade())
+        return;
+
     if (!_EnterEvadeMode(why))
         return;
 
@@ -342,6 +308,70 @@ void CreatureAI::EnterEvadeMode(EvadeReason why)
     Reset();
 }
 
+// Only the players who actually engaged this creature inside this instance
+// are considered encounter participants. Players elsewhere in a raid group
+// never enter this set.
+void CreatureAI::RefreshInstanceCombatParticipants()
+{
+    if (!me->GetMap()->IsDungeon() || (!me->IsDungeonBoss() &&
+        !(me->GetInstanceScript() && me->GetInstanceScript()->IsEncounterInProgress())))
+        return;
+
+    for (MapReference const& ref : me->GetMap()->GetPlayers())
+    {
+        Player* player = ref.GetSource();
+        if (!player || !player->IsInWorld() || player->IsGameMaster() || !player->IsAlive())
+            continue;
+
+        // Do not enroll nearby spectators merely because the instance contains them.
+        if (me->GetThreatManager().IsThreatenedBy(player, true) ||
+            (me->GetVictim() && me->GetVictim()->GetGUID() == player->GetGUID()))
+            _instanceCombatParticipants.insert(player->GetGUID());
+    }
+}
+
+bool CreatureAI::HasInstanceCombatParticipant(bool requireEligible) const
+{
+    if (!me->GetMap()->IsDungeon())
+        return false;
+
+    for (MapReference const& ref : me->GetMap()->GetPlayers())
+    {
+        Player* player = ref.GetSource();
+        if (!player || !player->IsInWorld() || player->IsGameMaster() || !player->IsAlive())
+            continue;
+
+        if (!_instanceCombatParticipants.count(player->GetGUID()))
+            continue;
+
+        if (requireEligible && IsPlayerExcludedFromInstanceWipe(player))
+            continue;
+
+        return true;
+    }
+
+    return false;
+}
+
+bool CreatureAI::DelayInstanceNoHostilesEvade()
+{
+    if (!me->GetMap()->IsDungeon() || _instanceCombatParticipants.empty())
+        return false;
+
+    // True encounter exit (death, Feign Death, Divine Intervention, Vanish,
+    // completed Invisibility, Shadowmeld) must not keep the boss active.
+    if (!HasInstanceCombatParticipant(true))
+        return false;
+
+    auto const now = std::chrono::steady_clock::now();
+    if (_instanceNoHostilesSince == std::chrono::steady_clock::time_point{})
+        _instanceNoHostilesSince = now;
+
+    // Briefly preserve the encounter if a mechanic temporarily removes all
+    // valid hostile targets. Do not prevent normal resets indefinitely.
+    return now - _instanceNoHostilesSince < std::chrono::seconds(4);
+}
+
 bool CreatureAI::UpdateVictim()
 {
     if (!IsEngaged())
@@ -353,10 +383,11 @@ bool CreatureAI::UpdateVictim()
         return false;
     }
 
-    // Check the instance player state before selecting another victim. This is
-    // required so a remaining pet, guardian, or vehicle cannot keep an encounter
-    // active after every player is dead or protected by an encounter-exit effect.
-    if (IsInstanceEncounterWipe(me))
+    RefreshInstanceCombatParticipants();
+
+    // Do not let pets/guardians sustain an encounter when all actual players
+    // who fought this creature are dead or explicitly out of combat.
+    if (!_instanceCombatParticipants.empty() && !HasInstanceCombatParticipant(true))
     {
         EnterEvadeMode(EVADE_REASON_NO_HOSTILES);
         return false;
@@ -367,6 +398,9 @@ bool CreatureAI::UpdateVictim()
         if (Unit* victim = me->SelectVictim())
             if (victim != me->GetVictim())
                 AttackStart(victim);
+
+        if (me->GetVictim())
+            _instanceNoHostilesSince = {};
 
         return me->GetVictim() != nullptr;
     }
@@ -389,6 +423,15 @@ void CreatureAI::EngagementStart(Unit* who)
         return;
     }
     _isEngaged = true;
+    _instanceCombatParticipants.clear();
+    _instanceNoHostilesSince = {};
+
+    if (me->GetMap()->IsDungeon() && who)
+    {
+        Player* player = who->GetCharmerOrOwnerPlayerOrPlayerItself();
+        if (player && player->GetMap() == me->GetMap() && !player->IsGameMaster())
+            _instanceCombatParticipants.insert(player->GetGUID());
+    }
 
     me->AtEngage(who);
 }
@@ -401,6 +444,8 @@ void CreatureAI::EngagementOver()
         return;
     }
     _isEngaged = false;
+    _instanceCombatParticipants.clear();
+    _instanceNoHostilesSince = {};
 
     me->AtDisengage();
 }
