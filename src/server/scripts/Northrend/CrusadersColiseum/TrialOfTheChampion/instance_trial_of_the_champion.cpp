@@ -28,6 +28,8 @@
 #include "ScriptedCreature.h"
 #include "ScriptMgr.h"
 #include "trial_of_the_champion.h"
+#include <algorithm>
+#include <initializer_list>
 
 // ★ 그리드 검색용 추가
 #include "CellImpl.h"
@@ -155,184 +157,74 @@ public:
         // ─────────────────────────────────────────────────
         void OnPlayerEnter(Player* player) override
         {
-            // 인스턴스 진영 기록
             if (!_teamInInstance)
                 _teamInInstance = player->GetTeam();
 
-			WorldObject* source = player;
-			auto DespawnByEntry = [source](uint32 entry)
+            // A late arrival must never reset a running encounter, including its intro.
+            if (_initialized || _activeEncounter != MAX_ENCOUNTER || _restoreGround)
+                return;
+            _initialized = true;
+
+            if (GetBossState(DATA_GRAND_CHAMPIONS) != DONE)
+                ResetGrandChampions(true);
+            else if (GetBossState(DATA_ARGENT_CHALLENGE) != DONE)
+                ResetArgentChallenge();
+            else if (GetBossState(DATA_BLACK_KNIGHT) != DONE)
+                ResetBlackKnight();
+        }
+
+        void Update(uint32 diff) override
+        {
+            if (_wipeCheckTimer > diff)
             {
-                std::list<Creature*> list;
-                Trinity::AllCreaturesOfEntryInRange check(source, entry, 200.0f);
-                Trinity::CreatureListSearcher<Trinity::AllCreaturesOfEntryInRange> searcher(source, list, check);
-                Cell::VisitGridObjects(source, searcher, 200.0f);
+                _wipeCheckTimer -= diff;
+                return;
+            }
+            _wipeCheckTimer = 5000;
 
-                for (Creature* c : list)
-                    c->DespawnOrUnsummon();
-            };
-
-            EncounterState const grandChampionsState = GetBossState(DATA_GRAND_CHAMPIONS);
-            EncounterState const argentChallengeState = GetBossState(DATA_ARGENT_CHALLENGE);
-
-            bool const resetGrandChampions =
-                grandChampionsState == NOT_STARTED ||
-                grandChampionsState == TO_BE_DECIDED ||
-                grandChampionsState == FAIL;
-
-            bool const resetArgentChallenge =
-                grandChampionsState == DONE &&
-                (
-                    argentChallengeState == NOT_STARTED ||
-                    argentChallengeState == TO_BE_DECIDED ||
-                    argentChallengeState == FAIL
-                );
-
-            // 1넴이 아직 DONE이 아닌 경우에만 정리/초기화
-            if (resetGrandChampions)
+            bool alive = HasLivingPlayers();
+            if (_restoreGround)
             {
-                // 1) 그랜드 챔피언 본체 10명(얼/호드 모두) 제거
-                static uint32 const sGrandChampEntries[] =
-                {
-                    // Horde
-                    NPC_MOKRA,
-                    NPC_ERESSEA,
-                    NPC_RUNOK,
-                    NPC_ZULTORE,
-                    NPC_VISCERI,
-                    // Alliance
-                    NPC_JACOB,
-                    NPC_AMBROSE,
-                    NPC_COLOSOS,
-                    NPC_JAELYNE,
-                    NPC_LANA
-                };
-
-                for (uint32 entry : sGrandChampEntries)
-                    DespawnByEntry(entry);
-
-                // 2) 그랜드 챔피언 전용 탈것 10종 제거
-                static uint32 const sGrandChampMountEntries[] =
-                {
-                    // Alliance mounts
-                    VEHICLE_MARSHAL_JACOB_ALERIUS_MOUNT,
-                    VEHICLE_AMBROSE_BOLTSPARK_MOUNT,
-                    VEHICLE_COLOSOS_MOUNT,
-                    VEHICLE_EVENSONG_MOUNT,
-                    VEHICLE_LANA_STOUTHAMMER_MOUNT,
-                    // Horde mounts
-                    VEHICLE_MOKRA_SKULLCRUSHER_MOUNT,
-                    VEHICLE_ERESSEA_DAWNSINGER_MOUNT,
-                    VEHICLE_RUNOK_WILDMANE_MOUNT,
-                    VEHICLE_ZUL_TORE_MOUNT,
-                    VEHICLE_DEATHSTALKER_VESCERI_MOUNT
-                };
-
-                for (uint32 entry : sGrandChampMountEntries)
-                    DespawnByEntry(entry);
-
-                // 3) Lesser Champion 10종 제거
-                static uint32 const sLesserEntries[] =
-                {
-                    // Horde Lesser
-                    NPC_ORGRIMMAR_CHAMPION,
-                    NPC_SILVERMOON_CHAMPION,
-                    NPC_THUNDER_BLUFF_CHAMPION,
-                    NPC_SEN_JIN_CHAMPION,
-                    NPC_UNDERCITY_CHAMPION,
-                    // Alliance Lesser
-                    NPC_STORMWIND_CHAMPION,
-                    NPC_GNOMEREGAN_CHAMPION,
-                    NPC_EXODAR_CHAMPION,
-                    NPC_DARNASSUS_CHAMPION,
-                    NPC_IRONFORGE_CHAMPION
-                };
-
-                for (uint32 entry : sLesserEntries)
-                    DespawnByEntry(entry);
-
-                // 4) Warhorse / Battleworg 포함 차량들(_vehicles) 정리 + 방어 버프 제거
-                SetData(DATA_REMOVE_VEHICLES, 0);
-
-                // 5) 내부 GUID/카운터 리셋
-                for (uint8 i = 0; i < GrandChampionsCount; ++i)
-                {
-                    _grandChampionGUIDs[i].Clear();
-                    _grandChampionVehicleGUIDs[i].Clear();
-                }
-                _argentSoldierDeaths  = 0;
-                _argentMountsSpawned  = false;
-
-                // 6) 아나운서 원위치 복귀
-                if (Creature* announcer = GetCreature(DATA_ANNOUNCER))
-                {
-                    announcer->GetMotionMaster()->Clear();
-                    announcer->GetMotionMaster()->MoveTargetedHome();
-                    announcer->SetReactState(REACT_PASSIVE);
-                    announcer->RemoveFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_NON_ATTACKABLE);
-					announcer->SetFlag(UNIT_NPC_FLAGS, UNIT_NPC_FLAG_GOSSIP);
-					announcer->AI()->Reset();
-                }
-
-				 // Warhorse / Battleworg 초기 스폰 (중복 방지는 내부 플래그로 제어)
-				SpawnInitialArgentMounts();
+                if (alive)
+                    RestoreGroundChampions();
+                return;
             }
 
-			// 2넴이 아직 DONE이 아닌 경우에만 정리/초기화
-            if (resetArgentChallenge)
+            if (_activeEncounter == MAX_ENCOUNTER)
+                return;
+
+            if (alive)
             {
-                static uint32 const sBossArgentEntries[] =
-                {
-                    // Argent Champions
-					NPC_EADRIC,
-					NPC_PALETRESS,
-
-					NPC_ARGENT_LIGHWIELDER,
-					NPC_ARGENT_MONK,
-					NPC_PRIESTESS,
-
-					// Memories
-					NPC_MEMORY_HOGGER,
-					NPC_MEMORY_VANCLEEF,
-					NPC_MEMORY_MUTANUS,
-					NPC_MEMORY_HEROD,
-					NPC_MEMORY_LUCIFRON,
-					NPC_MEMORY_THUNDERAAN,
-					NPC_MEMORY_CHROMAGGUS,
-					NPC_MEMORY_HAKKAR,
-					NPC_MEMORY_VEKNILASH,
-					NPC_MEMORY_KALITHRESH,
-					NPC_MEMORY_MALCHEZAAR,
-					NPC_MEMORY_GRUUL,
-					NPC_MEMORY_VASHJ,
-					NPC_MEMORY_ARCHIMONDE,
-					NPC_MEMORY_ILLIDAN,
-					NPC_MEMORY_DELRISSA,
-					NPC_MEMORY_MURU,
-					NPC_MEMORY_INGVAR,
-					NPC_MEMORY_CYANIGOSA,
-					NPC_MEMORY_ECK,
-					NPC_MEMORY_ONYXIA,
-					NPC_MEMORY_HEIGAN,
-					NPC_MEMORY_IGNIS,
-					NPC_MEMORY_VEZAX,
-					NPC_MEMORY_ALGALON,
-                };
-
-                for (uint32 entry : sBossArgentEntries)
-                    DespawnByEntry(entry);
-
-                // 6) 아나운서 원위치 복귀
-                if (Creature* announcer = GetCreature(DATA_ANNOUNCER))
-                {
-                    announcer->GetMotionMaster()->Clear();
-                    announcer->GetMotionMaster()->MoveTargetedHome();
-                    announcer->SetReactState(REACT_PASSIVE);
-                    announcer->RemoveFlag(UNIT_FIELD_FLAGS, UNIT_FLAG_NON_ATTACKABLE);
-					announcer->SetFlag(UNIT_NPC_FLAGS, UNIT_NPC_FLAG_GOSSIP);
-					announcer->AI()->Reset();
-                }
+                _hadParticipants = true;
+                return;
             }
 
+            // Count a non-GM even if the entire party died between watchdog ticks.
+            Map::PlayerList const& players = instance->GetPlayers();
+            for (auto itr = players.begin(); itr != players.end(); ++itr)
+                if (Player* player = itr->GetSource())
+                    if (!player->IsGameMaster())
+                        _hadParticipants = true;
+
+            // Do not interrupt GM-only testing or a successful defeat/outro.
+            if (!_hadParticipants || GetBossState(_activeEncounter) == SPECIAL)
+                return;
+
+            uint32 encounter = _activeEncounter;
+            _activeEncounter = MAX_ENCOUNTER;
+            _hadParticipants = false;
+            TC_LOG_INFO("scripts", "Trial of the Champion: wipe detected at encounter {} (ground phase {}).", encounter, _groundPhase);
+
+            if (encounter == DATA_GRAND_CHAMPIONS)
+            {
+                bool ground = _groundPhase;
+                ResetGrandChampions(!ground);
+                _restoreGround = ground;
+            }
+            else if (encounter == DATA_ARGENT_CHALLENGE)
+                ResetArgentChallenge();
+            else if (encounter == DATA_BLACK_KNIGHT)
+                ResetBlackKnight();
         }
 
         void OnCreatureCreate(Creature* creature) override
@@ -426,6 +318,14 @@ public:
             if (!InstanceScript::SetBossState(id, state))
                 return false;
 
+            if (state == DONE && _activeEncounter == id)
+            {
+                _activeEncounter = MAX_ENCOUNTER;
+                _hadParticipants = false;
+                _groundPhase = false;
+                _restoreGround = false;
+            }
+
             switch (id)
             {
                 case DATA_GRAND_CHAMPIONS:
@@ -513,6 +413,23 @@ public:
         {
             switch (type)
             {
+                case DATA_TOC_ENCOUNTER_START:
+                    if (data < MAX_ENCOUNTER && GetBossState(data) != DONE)
+                    {
+                        _activeEncounter = data;
+                        _hadParticipants = HasLivingPlayers();
+                        _wipeCheckTimer = 5000;
+                    }
+                    break;
+                case DATA_TOC_GROUND_PHASE:
+                    if (!_groundPhase && _activeEncounter == DATA_GRAND_CHAMPIONS)
+                    {
+                        for (uint8 i = 0; i < GrandChampionsCount; ++i)
+                            if (Creature* champion = instance->GetCreature(_grandChampionGUIDs[i]))
+                                _groundEntries[i] = champion->GetEntry();
+                        _groundPhase = _groundEntries[0] && _groundEntries[1] && _groundEntries[2];
+                    }
+                    break;
                 case DATA_REMOVE_VEHICLES:
                 {
                     // Warhorse / Battleworg 포함 모든 _vehicles 제거
@@ -610,6 +527,200 @@ public:
         }
 
     private:
+        bool HasLivingPlayers() const
+        {
+            Map::PlayerList const& players = instance->GetPlayers();
+            for (auto itr = players.begin(); itr != players.end(); ++itr)
+                if (Player* player = itr->GetSource())
+                    if (player->IsAlive() && !player->IsGameMaster())
+                        return true;
+            return false;
+        }
+
+        void DespawnEntries(std::initializer_list<uint32> entries)
+        {
+            GuidVector remove;
+            auto const& objects = instance->GetObjectsStore().GetElements()._elements._element;
+            for (auto const& itr : objects)
+                if (itr.second && std::find(entries.begin(), entries.end(), itr.second->GetEntry()) != entries.end())
+                    remove.push_back(itr.first);
+
+            for (ObjectGuid const& guid : remove)
+                if (Creature* creature = instance->GetCreature(guid))
+                    creature->DespawnOrUnsummon();
+        }
+
+        void ResetEncounterState(uint32 encounter)
+        {
+            EncounterState state = GetBossState(encounter);
+            if (state == DONE)
+                return;
+            if (state == IN_PROGRESS)
+                SetBossState(encounter, FAIL);
+            if (GetBossState(encounter) != NOT_STARTED)
+                SetBossState(encounter, NOT_STARTED);
+            HandleGameObject(GetObjectGuid(DATA_MAIN_GATE), false);
+        }
+
+        void ResetAnnouncer(bool enableGossip)
+        {
+            if (Creature* announcer = GetCreature(DATA_ANNOUNCER))
+            {
+                if (!announcer->IsAlive())
+                    announcer->Respawn(true);
+                announcer->CombatStop(true);
+                announcer->RemoveAllAuras();
+                announcer->RemoveAurasDueToSpell(66804); // Black Knight intro feign death
+                announcer->SetStandState(UNIT_STAND_STATE_STAND);
+                announcer->SetFullHealth();
+                announcer->SetReactState(REACT_PASSIVE);
+                announcer->RemoveUnitFlag(UNIT_FLAG_NON_ATTACKABLE | UNIT_FLAG_UNINTERACTIBLE);
+                if (enableGossip)
+                    announcer->SetNpcFlag(UNIT_NPC_FLAG_GOSSIP);
+                else
+                    announcer->RemoveNpcFlag(UNIT_NPC_FLAG_GOSSIP);
+                announcer->GetMotionMaster()->Clear();
+                announcer->GetMotionMaster()->MoveTargetedHome();
+                announcer->AI()->Reset();
+            }
+        }
+
+        void ResetGrandChampions(bool restartMounted)
+        {
+            ResetAnnouncer(restartMounted);
+            DespawnEntries({
+                NPC_MOKRA,
+                NPC_ERESSEA,
+                NPC_RUNOK,
+                NPC_ZULTORE,
+                NPC_VISCERI,
+                NPC_JACOB,
+                NPC_AMBROSE,
+                NPC_COLOSOS,
+                NPC_JAELYNE,
+                NPC_LANA,
+                VEHICLE_MARSHAL_JACOB_ALERIUS_MOUNT,
+                VEHICLE_AMBROSE_BOLTSPARK_MOUNT,
+                VEHICLE_COLOSOS_MOUNT,
+                VEHICLE_EVENSONG_MOUNT,
+                VEHICLE_LANA_STOUTHAMMER_MOUNT,
+                VEHICLE_MOKRA_SKULLCRUSHER_MOUNT,
+                VEHICLE_ERESSEA_DAWNSINGER_MOUNT,
+                VEHICLE_RUNOK_WILDMANE_MOUNT,
+                VEHICLE_ZUL_TORE_MOUNT,
+                VEHICLE_DEATHSTALKER_VESCERI_MOUNT,
+                NPC_ORGRIMMAR_CHAMPION,
+                NPC_SILVERMOON_CHAMPION,
+                NPC_THUNDER_BLUFF_CHAMPION,
+                NPC_SEN_JIN_CHAMPION,
+                NPC_UNDERCITY_CHAMPION,
+                NPC_STORMWIND_CHAMPION,
+                NPC_GNOMEREGAN_CHAMPION,
+                NPC_EXODAR_CHAMPION,
+                NPC_DARNASSUS_CHAMPION,
+                NPC_IRONFORGE_CHAMPION
+            });
+            SetData(DATA_REMOVE_VEHICLES, 0);
+            for (uint8 i = 0; i < GrandChampionsCount; ++i)
+            {
+                _grandChampionGUIDs[i].Clear();
+                _grandChampionVehicleGUIDs[i].Clear();
+            }
+
+            ResetEncounterState(DATA_GRAND_CHAMPIONS);
+            if (restartMounted)
+            {
+                _groundPhase = false;
+                _restoreGround = false;
+                for (uint32& entry : _groundEntries)
+                    entry = 0;
+                SpawnInitialArgentMounts();
+            }
+        }
+
+        void RestoreGroundChampions()
+        {
+            static Position const positions[GrandChampionsCount] =
+            {
+                { 739.678f, 660.975f, 412.393f, 4.49f },
+                { 746.71f, 661.02f, 411.69f, 4.6f },
+                { 754.34f, 660.70f, 412.39f, 4.79f }
+            };
+
+            for (uint8 i = 0; i < GrandChampionsCount; ++i)
+            {
+                if (!_groundEntries[i])
+                {
+                    ResetGrandChampions(true);
+                    return;
+                }
+
+                if (Creature* champion = instance->SummonCreature(_groundEntries[i], positions[i]))
+                {
+                    _grandChampionGUIDs[i] = champion->GetGUID();
+                    champion->AI()->SetData(DATA_TOC_RESTORE_GROUND_CHAMPION, 1);
+                }
+                else
+                {
+                    ResetGrandChampions(false);
+                    return;
+                }
+            }
+
+            _restoreGround = false;
+            _activeEncounter = DATA_GRAND_CHAMPIONS;
+            _hadParticipants = true;
+        }
+
+        void ResetArgentChallenge()
+        {
+            ResetAnnouncer(true);
+            DespawnEntries({
+                NPC_EADRIC,
+                NPC_PALETRESS,
+                NPC_ARGENT_LIGHWIELDER,
+                NPC_ARGENT_MONK,
+                NPC_PRIESTESS,
+                NPC_MEMORY_HOGGER,
+                NPC_MEMORY_VANCLEEF,
+                NPC_MEMORY_MUTANUS,
+                NPC_MEMORY_HEROD,
+                NPC_MEMORY_LUCIFRON,
+                NPC_MEMORY_THUNDERAAN,
+                NPC_MEMORY_CHROMAGGUS,
+                NPC_MEMORY_HAKKAR,
+                NPC_MEMORY_VEKNILASH,
+                NPC_MEMORY_KALITHRESH,
+                NPC_MEMORY_MALCHEZAAR,
+                NPC_MEMORY_GRUUL,
+                NPC_MEMORY_VASHJ,
+                NPC_MEMORY_ARCHIMONDE,
+                NPC_MEMORY_ILLIDAN,
+                NPC_MEMORY_DELRISSA,
+                NPC_MEMORY_MURU,
+                NPC_MEMORY_INGVAR,
+                NPC_MEMORY_CYANIGOSA,
+                NPC_MEMORY_ECK,
+                NPC_MEMORY_ONYXIA,
+                NPC_MEMORY_HEIGAN,
+                NPC_MEMORY_IGNIS,
+                NPC_MEMORY_VEZAX,
+                NPC_MEMORY_ALGALON
+            });
+            _argentChampionGUID.Clear();
+            _argentSoldierDeaths = 0;
+            ResetEncounterState(DATA_ARGENT_CHALLENGE);
+        }
+
+        void ResetBlackKnight()
+        {
+            ResetAnnouncer(true);
+            DespawnEntries({ NPC_BLACK_KNIGHT, VEHICLE_BLACK_KNIGHT, NPC_RISEN_GHOUL,
+                NPC_RISEN_JAEREN, NPC_RISEN_ARELAS, NPC_DESECRATION_STALKER });
+            _blackKnightVehicleGUID.Clear();
+            ResetEncounterState(DATA_BLACK_KNIGHT);
+        }
+
         // Warhorse/Battleworg 초기 스폰
         void SpawnInitialArgentMounts()
         {
@@ -655,6 +766,13 @@ public:
         uint8  _argentSoldierDeaths;
 
         bool   _argentMountsSpawned;
+        bool _initialized = false;
+        uint32 _activeEncounter = MAX_ENCOUNTER;
+        uint32 _wipeCheckTimer = 5000;
+        bool _hadParticipants = false;
+        bool _groundPhase = false;
+        bool _restoreGround = false;
+        uint32 _groundEntries[GrandChampionsCount] = {};
     };
 
     InstanceScript* GetInstanceScript(InstanceMap* map) const override
