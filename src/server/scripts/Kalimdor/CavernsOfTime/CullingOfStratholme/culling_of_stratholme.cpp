@@ -240,8 +240,6 @@ enum Chromie1Gossip
     GOSSIP_OFFSET_EXPLAIN_1,
     GOSSIP_OFFSET_EXPLAIN_2,
     GOSSIP_OFFSET_SKIP_1,
-    GOSSIP_OFFSET_OPEN_GM_MENU,
-    GOSSIP_OFFSET_GM_INITIAL,
 
     GOSSIP_MENU_INITIAL = 9586,
     GOSSIP_TEXT_INITIAL = 12939,
@@ -306,8 +304,7 @@ class npc_chromie_start : public CreatureScript
                 if (InstanceScript* instance = me->GetInstanceScript())
                 {
                     InitGossipMenuFor(player, GOSSIP_MENU_INITIAL);
-                    if (player->CanBeGameMaster()) // GM instance state override menu
-                        AddGossipItemFor(player, GOSSIP_ICON_INTERACT_1, "[GM] Access instance control panel", GOSSIP_SENDER_MAIN, GOSSIP_ACTION_INFO_DEF + AsUnderlyingType(GOSSIP_OFFSET_OPEN_GM_MENU));
+
 
                     uint32 state = instance->GetData(DATA_INSTANCE_PROGRESS);
                     if (state < PURGE_STARTING)
@@ -320,8 +317,6 @@ class npc_chromie_start : public CreatureScript
                             {
                                 if (Player* player = it->GetSource())
                                 {
-                                    if (player->IsGameMaster())
-                                        continue;
                                     if (!player->HasAchieved(instance->instance->GetSpawnMode() == DUNGEON_DIFFICULTY_HEROIC ? ACHIEVEMENT_HEROIC : ACHIEVEMENT_NORMAL))
                                     {
                                         shouldAddSkipGossip = false;
@@ -379,33 +374,8 @@ class npc_chromie_start : public CreatureScript
                         if (!player->HasItemCount(ITEM_ARCANE_DISRUPTOR))
                             me->CastSpell(player, SPELL_SUMMON_ARCANE_DISRUPTOR);
                         break;
-                    case GOSSIP_OFFSET_OPEN_GM_MENU:
-                        AddGossipItemFor(player, GOSSIP_ICON_INTERACT_1, "Teleport all players to Arthas", GOSSIP_SENDER_MAIN, GOSSIP_ACTION_INFO_DEF + AsUnderlyingType(GOSSIP_OFFSET_GM_INITIAL));
-                        for (uint32 state = 1; state <= COMPLETE; state = state << 1)
-                        {
-                            if (GetStableStateFor(COSProgressStates(state)) == state)
-                                AddGossipItemFor(player, GOSSIP_ICON_INTERACT_1, Trinity::StringFormat("Set instance progress to 0x{:05X}", state), GOSSIP_SENDER_MAIN, GOSSIP_ACTION_INFO_DEF + AsUnderlyingType(GOSSIP_OFFSET_GM_INITIAL) + state);
-                        }
-                        for (uint32 state = 1; state <= COMPLETE; state = state << 1)
-                        {
-                            if (GetStableStateFor(COSProgressStates(state)) != state)
-                                AddGossipItemFor(player, GOSSIP_ICON_INTERACT_1, Trinity::StringFormat("Force state to 0x{:05X} (UNSTABLE)", state), GOSSIP_SENDER_MAIN, GOSSIP_ACTION_INFO_DEF + AsUnderlyingType(GOSSIP_OFFSET_GM_INITIAL) + state);
-                        }
-                        SendGossipMenuFor(player, GOSSIP_TEXT_SKIP_1, me->GetGUID());
-                        break;
-                    case GOSSIP_OFFSET_GM_INITIAL:
+                    default:
                         CloseGossipMenuFor(player);
-                        if (!player->CanBeGameMaster())
-                            break;
-                        if (InstanceScript* instance = me->GetInstanceScript())
-                            instance->SetGuidData(DATA_GM_RECALL, player->GetGUID());
-                        break;
-                    default: // handle GM instance state switch
-                        CloseGossipMenuFor(player);
-                        if (!player->CanBeGameMaster())
-                            break;
-                        if (InstanceScript* instance = me->GetInstanceScript())
-                            instance->SetData(DATA_GM_OVERRIDE, action - GOSSIP_ACTION_INFO_DEF - AsUnderlyingType(GOSSIP_OFFSET_GM_INITIAL));
                         break;
                 }
                 return false;
