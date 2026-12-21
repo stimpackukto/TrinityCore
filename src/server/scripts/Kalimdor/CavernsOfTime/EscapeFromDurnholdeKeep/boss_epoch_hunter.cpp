@@ -1,10 +1,10 @@
 /*
- * This file is part of the TrinityCore Project. See AUTHORS file for Copyright information
+ * This file is part of the AzerothCore Project. See AUTHORS file for Copyright information
  *
- * This program is free software; you can redistribute it and/or modify it
- * under the terms of the GNU General Public License as published by the
- * Free Software Foundation; either version 2 of the License, or (at your
- * option) any later version.
+ * This program is free software; you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation; either version 2 of the License, or
+ * (at your option) any later version.
  *
  * This program is distributed in the hope that it will be useful, but WITHOUT
  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
@@ -15,111 +15,86 @@
  * with this program. If not, see <http://www.gnu.org/licenses/>.
  */
 
-/* Missing spawns pre-event, missing speech to be coordinated with rest of escort event  */
-
 #include "ScriptMgr.h"
 #include "InstanceScript.h"
-#include "old_hillsbrad.h"
+#include "ObjectAccessor.h"
 #include "ScriptedCreature.h"
+#include "old_hillsbrad.h"
 
-enum EpochHunterTexts
+enum Text
 {
-    SAY_ENTER                   = 0,
-    SAY_AGGRO                   = 1,
-    SAY_SLAY                    = 2,
-    SAY_BREATH                  = 3,
-    SAY_DEATH                   = 4
+    SAY_AGGRO                    = 5,
+    SAY_SLAY                     = 6,
+    SAY_BREATH                   = 7,
+    SAY_DEATH                    = 8
 };
 
-enum EpochHunterSpells
+enum Spells
 {
-    SPELL_SAND_BREATH           = 31914,
-    SPELL_IMPENDING_DEATH       = 31916,
-    SPELL_MAGIC_DISRUPTION_AURA = 33834,
-    SPELL_WING_BUFFET           = 31475
+    SPELL_SAND_BREATH            = 31914,
+    SPELL_IMPENDING_DEATH        = 31916,
+    SPELL_MAGIC_DISRUPTION_AURA  = 33834,
+    SPELL_WING_BUFFET            = 31475
 };
 
-enum EpochHunterEvents
-{
-    EVENT_SAND_BREATH           = 1,
-    EVENT_IMPENDING_DEATH,
-    EVENT_MAGIC_DISRUPTION_AURA,
-    EVENT_WING_BUFFET
-};
-
-// 18096 - Epoch Hunter
 struct boss_epoch_hunter : public BossAI
 {
     boss_epoch_hunter(Creature* creature) : BossAI(creature, DATA_EPOCH_HUNTER) { }
 
-    void Reset() override
-    {
-        BossAI::Reset();
-    }
-
     void JustEngagedWith(Unit* who) override
     {
-        BossAI::JustEngagedWith(who);
+        _JustEngagedWith(who);
         Talk(SAY_AGGRO);
-        events.ScheduleEvent(EVENT_SAND_BREATH, 8s, 16s);
-        events.ScheduleEvent(EVENT_IMPENDING_DEATH, 25s, 30s);
-        events.ScheduleEvent(EVENT_MAGIC_DISRUPTION_AURA, 40s);
-        events.ScheduleEvent(EVENT_WING_BUFFET, 35s);
+        scheduler.Schedule(8s, [this](TaskContext context)
+        {
+            if (roll_chance_i(50))
+            {
+                Talk(SAY_BREATH);
+            }
+            DoCastVictim(SPELL_SAND_BREATH);
+            context.Repeat(20s);
+        }).Schedule(2s, [this](TaskContext context)
+        {
+            DoCastVictim(SPELL_IMPENDING_DEATH);
+            context.Repeat(30s);
+        }).Schedule(20s, [this](TaskContext context)
+        {
+            DoCastSelf(SPELL_MAGIC_DISRUPTION_AURA);
+            context.Repeat(30s);
+        }).Schedule(14s, [this](TaskContext context)
+        {
+            DoCastSelf(SPELL_WING_BUFFET);
+            context.Repeat(30s);
+        });
     }
 
-    void KilledUnit(Unit* /*victim*/) override
+    void KilledUnit(Unit* victim) override
     {
-        Talk(SAY_SLAY);
-    }
-
-    void JustDied(Unit* killer) override
-    {
-        BossAI::JustDied(killer);
-        Talk(SAY_DEATH);
-
-        instance->SetData(TYPE_THRALL_EVENT, OH_ESCORT_FINISHED);
+        if (victim->IsPlayer())
+            Talk(SAY_SLAY);
     }
 
     void UpdateAI(uint32 diff) override
     {
         if (!UpdateVictim())
             return;
+        scheduler.Update(diff);
+        if (!me->HasUnitState(UNIT_STATE_CASTING))
+            DoMeleeAttackIfReady();
+    }
 
-        events.Update(diff);
-
-        if (me->HasUnitState(UNIT_STATE_CASTING))
+    void JustDied(Unit* killer) override
+    {
+        if (killer && killer == me)
             return;
 
-        while (uint32 eventId = events.ExecuteEvent())
+        _JustDied();
+        Talk(SAY_DEATH);
+        me->GetInstanceScript()->SetData(DATA_ESCORT_PROGRESS, ENCOUNTER_PROGRESS_EPOCH_KILLED);
+        if (Creature* taretha = ObjectAccessor::GetCreature(*me, me->GetInstanceScript()->GetGuidData(DATA_TARETHA_GUID)))
         {
-            switch (eventId)
-            {
-                case EVENT_SAND_BREATH:
-                    DoCastVictim(SPELL_SAND_BREATH);
-                    Talk(SAY_BREATH);
-                    events.Repeat(10s, 20s);
-                    break;
-                case EVENT_IMPENDING_DEATH:
-                    DoCastVictim(SPELL_IMPENDING_DEATH);
-                    events.Repeat(25s, 30s);
-                    break;
-                case EVENT_MAGIC_DISRUPTION_AURA:
-                    DoCastSelf(SPELL_MAGIC_DISRUPTION_AURA);
-                    events.Repeat(15s);
-                    break;
-                case EVENT_WING_BUFFET:
-                    DoCastSelf(SPELL_WING_BUFFET);
-                    events.Repeat(25s, 35s);
-                    break;
-                default:
-                    break;
-            }
-
-            if (me->HasUnitState(UNIT_STATE_CASTING))
-                return;
+            taretha->AI()->DoAction(me->GetEntry());
         }
-
-        DoMeleeAttackIfReady();
     }
 };
 
