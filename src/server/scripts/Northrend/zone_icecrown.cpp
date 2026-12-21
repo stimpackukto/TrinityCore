@@ -2024,7 +2024,7 @@ struct npc_icecrown_horde_infra_green_bomber : public NullCreatureAI
 
             TC_LOG_INFO("scripts", "HordeBomber hit: entry={} attacker={} remainingDamage={} shield={}", me->GetEntry(), attacker->GetEntry(), damage, me->GetAuraCount(SPELL_HORDE_BOMBER_SHIELD));
 
-            if (damage && me->HealthBelowPct(80) && urand(0, 1))
+            if (damage && !_fireCooldownMs && me->HealthBelowPct(80) && urand(1, 100) <= 25)
                 SpreadFire();
         }
     }
@@ -2047,6 +2047,8 @@ struct npc_icecrown_horde_infra_green_bomber : public NullCreatureAI
                 if (!banner->HasAura(SPELL_HORDE_BOMBER_FIRE))
                 {
                     banner->AddAura(SPELL_HORDE_BOMBER_FIRE, banner);
+                    if (banner->HasAura(SPELL_HORDE_BOMBER_FIRE))
+                        _fireCooldownMs = 10000;
                     TC_LOG_INFO("scripts", "HordeBomber ignite: entry={} seat={} burning={}", me->GetEntry(), int32(seat), banner->HasAura(SPELL_HORDE_BOMBER_FIRE));
                     break;
                 }
@@ -2179,6 +2181,8 @@ struct npc_icecrown_horde_infra_green_bomber : public NullCreatureAI
         if (_finished)
             return;
 
+        // The ignition cooldown persists even if every fire is extinguished.
+        _fireCooldownMs = diff >= _fireCooldownMs ? 0 : _fireCooldownMs - diff;
         _events.Update(diff);
         while (uint32 eventId = _events.ExecuteEvent())
         {
@@ -2208,6 +2212,7 @@ struct npc_icecrown_horde_infra_green_bomber : public NullCreatureAI
 private:
     EventMap _events;
     std::shared_ptr<HordeBomberPhaseState> _phaseState;
+    uint32 _fireCooldownMs = 0;
     uint8 _boardAttempts = 0;
     uint8 _missingRiderChecks = 0;
     bool _started = false;
@@ -2368,7 +2373,7 @@ class spell_icecrown_horde_bomber_fight_fire : public SpellScript
         if (fireTarget)
         {
             caster->CastSpell(fireTarget, SPELL_HORDE_BOMBER_EXTINGUISH, true);
-            if (urand(0, 2))
+            if (urand(1, 100) <= 80)
                 fireTarget->RemoveAurasDueToSpell(SPELL_HORDE_BOMBER_FIRE);
             success = !fireTarget->HasAura(SPELL_HORDE_BOMBER_FIRE);
         }
