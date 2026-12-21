@@ -606,6 +606,7 @@ class npc_announcer_toc5 : public CreatureScript
 
         void DoStartArgentChampionEncounter()
         {
+            instance->SetData(DATA_TOC_ENCOUNTER_START, DATA_ARGENT_CHALLENGE);
             // Removing vehicles (if not already been removed)
             instance->SetData(DATA_REMOVE_VEHICLES, 0);
             // Cleaning chest from arena
@@ -616,6 +617,7 @@ class npc_announcer_toc5 : public CreatureScript
 
         void DoStartBlackKnight()
         {
+            instance->SetData(DATA_TOC_ENCOUNTER_START, DATA_BLACK_KNIGHT);
             // Removing vehicles (if not already been removed)
             instance->SetData(DATA_REMOVE_VEHICLES, 0);
             // Cleaning chest from arena
@@ -654,6 +656,7 @@ class npc_announcer_toc5 : public CreatureScript
 
                     if (grandChampionState == NOT_STARTED || grandChampionState == TO_BE_DECIDED || grandChampionState == FAIL)
                     {
+                        instance->SetData(DATA_TOC_ENCOUNTER_START, DATA_GRAND_CHAMPIONS);
                         instance->SetBossState(DATA_GRAND_CHAMPIONS, IN_PROGRESS);
 
                         if (startRp)
