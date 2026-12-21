@@ -460,7 +460,7 @@ struct npc_thrall_old_hillsbrad : public EscortAI
                     if (Creature* mount = me->SummonCreature(NPC_SKARLOC_MOUNT, 2488.64f, 625.77f, 58.26f, 4.71f, TEMPSUMMON_TIMED_DESPAWN, 7s))
                     {
                         mount->SetImmuneToNPC(true);
-                        mount->SetUnitFlag(UNIT_FLAG_NOT_SELECTABLE);
+                        mount->SetUnitFlag(UNIT_FLAG_UNINTERACTIBLE);
                     }
                     UnMountSelf();
                     _mounted = false;
@@ -612,7 +612,7 @@ struct npc_thrall_old_hillsbrad : public EscortAI
                 if (Creature* mount = me->SummonCreature(NPC_SKARLOC_MOUNT, 2049.12f, 252.31f, 62.855f, me->GetOrientation(), TEMPSUMMON_MANUAL_DESPAWN))
                 {
                     mount->SetImmuneToNPC(true);
-                    mount->SetUnitFlag(UNIT_FLAG_NOT_SELECTABLE);
+                    mount->SetUnitFlag(UNIT_FLAG_UNINTERACTIBLE);
                 }
             if (data == ENCOUNTER_PROGRESS_EPOCH_KILLED)
                 events.ScheduleEvent(EVENT_RESUME_OUTRO, 3s);
@@ -935,10 +935,9 @@ struct npc_thrall_old_hillsbrad : public EscortAI
                         if (instance->GetBossState(DATA_EPOCH_HUNTER) != DONE)
                             break;
                         Map::PlayerList const& players = me->GetMap()->GetPlayers();
-                        if (!players.IsEmpty())
-                            for (Map::PlayerList::const_iterator itr = players.begin(); itr != players.end(); ++itr)
-                                if (Player* player = itr->GetSource())
-                                    player->KilledMonsterCredit(20156);
+                        for (Map::PlayerList::const_iterator itr = players.begin(); itr != players.end(); ++itr)
+                            if (Player* player = itr->GetSource())
+                                player->KilledMonsterCredit(20156);
 
                         if (Creature* Taretha = ObjectAccessor::GetCreature(*me, instance->GetGuidData(DATA_TARETHA_GUID)))
                         {
