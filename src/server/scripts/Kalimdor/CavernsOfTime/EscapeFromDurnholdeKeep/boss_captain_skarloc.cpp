@@ -115,7 +115,7 @@ struct boss_captain_skarloc : public BossAI
             if (Creature* mount = me->SummonCreature(NPC_SKARLOC_MOUNT, startPath[2], TEMPSUMMON_MANUAL_DESPAWN))
             {
                 mount->SetImmuneToNPC(true);
-                mount->SetUnitFlag(UNIT_FLAG_NOT_SELECTABLE);
+                mount->SetUnitFlag(UNIT_FLAG_UNINTERACTIBLE);
             }
         }
 
