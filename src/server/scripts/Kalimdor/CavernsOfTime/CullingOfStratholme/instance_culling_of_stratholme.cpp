@@ -211,10 +211,15 @@ static bool ShouldRunArthasWatchdog(COSProgressStates state)
         case PURGE_PENDING:
         case PURGE_STARTING:
         case WAVES_IN_PROGRESS:
+        case WAVES_DONE:
         case TOWN_HALL_PENDING:
+        case TOWN_HALL:
         case TOWN_HALL_COMPLETE:
+        case GAUNTLET_TRANSITION:
         case GAUNTLET_PENDING:
+        case GAUNTLET_IN_PROGRESS:
         case GAUNTLET_COMPLETE:
+        case MALGANIS_IN_PROGRESS:
             return true;
         default:
             return false;
@@ -605,9 +610,10 @@ class instance_culling_of_stratholme : public InstanceMapScript
                             {
                                 _arthasGUID = newArthas->GetGUID();
                                 newArthas->setActive(true);
+                                events.CancelEvent(EVENT_RESPAWN_ARTHAS);
                             }
-
-                            events.CancelEvent(EVENT_RESPAWN_ARTHAS); // make sure we don't have two scheduled
+                            else
+                                events.RescheduleEvent(EVENT_RESPAWN_ARTHAS, 2s);
                             break;
                         }
                         case EVENT_ARTHAS_RECOVER_UTHER_RP:
@@ -632,6 +638,8 @@ class instance_culling_of_stratholme : public InstanceMapScript
 
                                 if (!arthas || !arthas->IsAlive())
                                 {
+                                    if (arthas)
+                                        arthas->DespawnOrUnsummon();
                                     _arthasGUID = ObjectGuid::Empty;
 
                                     if (_currentState == UTHER_TALK)
@@ -646,7 +654,23 @@ class instance_culling_of_stratholme : public InstanceMapScript
                                         break;
                                     }
 
-                                    TC_LOG_DEBUG("scripts.cos", "instance_culling_of_stratholme::Update: Arthas watchdog found missing Arthas. Scheduling respawn.");
+                                    // A new AI cannot resume an active encounter's spline/RP state.
+                                    // Restart at the stable checkpoint instead of spawning an idle Arthas.
+                                    if (_currentState == TOWN_HALL || _currentState == GAUNTLET_TRANSITION ||
+                                        _currentState == GAUNTLET_IN_PROGRESS || _currentState == MALGANIS_IN_PROGRESS)
+                                    {
+                                        COSProgressStates recoverState = GetStableStateFor(_currentState);
+                                        if (_currentState == TOWN_HALL && GetBossState(DATA_EPOCH) == DONE)
+                                            recoverState = TOWN_HALL_COMPLETE;
+                                        else if (_currentState == MALGANIS_IN_PROGRESS && GetBossState(DATA_MAL_GANIS) == DONE)
+                                            recoverState = COMPLETE;
+
+                                        TC_LOG_WARN("scripts.cos", "Arthas watchdog: missing in state {}, recovering at checkpoint {}.", uint32(_currentState), uint32(recoverState));
+                                        SetInstanceProgress(recoverState, true, true);
+                                        break;
+                                    }
+
+                                    TC_LOG_WARN("scripts.cos", "Arthas watchdog: missing in state {}, scheduling respawn.", uint32(_currentState));
                                     events.RescheduleEvent(EVENT_RESPAWN_ARTHAS, 1s);
                                 }
 
@@ -778,7 +802,7 @@ class instance_culling_of_stratholme : public InstanceMapScript
                     arthas->AI()->SetGUID(starterGUID, -startAction);
             }
 
-            void SetInstanceProgress(COSProgressStates state, bool force)
+            void SetInstanceProgress(COSProgressStates state, bool force, bool preserveGuardian = false)
             {
                 TC_LOG_DEBUG("scripts.cos", "instance_culling_of_stratholme::SetInstanceProgress: Instance progress is now 0x{:X}", (uint32)state);
                 _currentState = state;
@@ -887,12 +911,22 @@ class instance_culling_of_stratholme : public InstanceMapScript
                     events.Reset();
                     instance->DeleteRespawnTimes();
 
+                    // The Arthas watchdog must not remove the optional heroic encounter
+                    // or stop its existing countdown when recovering the escort.
+                    bool const keepGuardian = preserveGuardian && _infiniteGuardianTimeout &&
+                        GetBossState(DATA_INFINITE_CORRUPTOR) != DONE && GetBossState(DATA_INFINITE_CORRUPTOR) != FAIL;
+
                     // Reset respawn time on all permanent spawns, despawn all temporary spawns
                     // @todo dynspawn, this won't work
                     std::vector<Creature*> toDespawn;
                     std::unordered_map<ObjectGuid, Creature*> const& objects = instance->GetObjectsStore().GetElements()._elements._element;
                     for (std::unordered_map<ObjectGuid, Creature*>::const_iterator itr = objects.cbegin(); itr != objects.cend(); ++itr)
                     {
+                        if (keepGuardian && itr->second &&
+                            (itr->first == _corruptorGUID || itr->first == _guardianGUID ||
+                             (itr->second->GetEntry() == NPC_TIME_RIFT && CorruptorRiftPos.GetExactDist2d(itr->second) < 5.0f)))
+                            continue;
+
                         if (itr->second && (itr->second->isDead() || !itr->second->GetSpawnId() || itr->second->GetOriginalEntry() != itr->second->GetEntry()))
                         {
                             if (itr->second->getDeathState() == DEAD) // despawned, not corpse
@@ -909,7 +943,10 @@ class instance_culling_of_stratholme : public InstanceMapScript
                         creature->DespawnOrUnsummon(0s, 1s);
                     }
 
-                    SpawnInfiniteCorruptor();
+                    if (keepGuardian)
+                        events.RescheduleEvent(EVENT_GUARDIAN_TICK, 1s);
+                    else
+                        SpawnInfiniteCorruptor();
 
                     if (_currentState > CRATES_DONE)
                         events.RescheduleEvent(EVENT_RESPAWN_ARTHAS, 1s);
