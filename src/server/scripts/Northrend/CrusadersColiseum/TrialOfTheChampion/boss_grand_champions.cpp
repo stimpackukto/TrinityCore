@@ -267,6 +267,30 @@ struct boss_grand_championAI : BossAI
         _Reset();
     }
 
+    void SetData(uint32 type, uint32 /*data*/) override
+    {
+        if (type != DATA_TOC_RESTORE_GROUND_CHAMPION)
+            return;
+
+        // Restored after a wipe in the unmounted encounter, not a new jousting rider.
+        events.Reset();
+        LookingForMount = false;
+        MountedPhaseDone = true;
+        IsChampionDown = false;
+        bDone = false;
+        bHome = false;
+        uiPhase = 0;
+
+        me->ApplySpellImmune(SPELL_TRAMPLE_AURA, IMMUNITY_ID, SPELL_TRAMPLE_AURA, false);
+        me->SetRegenerateHealth(true);
+        me->SetFullHealth();
+        me->SetWalk(false);
+        me->RemoveUnitFlag(UNIT_FLAG_UNINTERACTIBLE);
+        me->SetHomePosition(me->GetPosition());
+        EnterAggressiveMode(me);
+        DoCastPennant(me);
+    }
+
     bool GrandChampionsOutOfVehicles()
     {
         for (int i = 0; i < 3; ++i)
@@ -727,6 +751,7 @@ struct boss_grand_championAI : BossAI
         if (!MountedPhaseDone && GrandChampionsOutOfVehicles())
         {
             // Champions have been defeated in jousting event
+            instance->SetData(DATA_TOC_GROUND_PHASE, 1);
             MountedPhaseDone = true;
             if (me->GetGUID() == instance->GetGuidData(DATA_GRAND_CHAMPION_1))
                 me->SetHomePosition(739.678f, 660.975f, 412.393f, 4.49f);
