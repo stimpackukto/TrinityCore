@@ -2016,7 +2016,7 @@ struct npc_icecrown_horde_infra_green_bomber : public NullCreatureAI
                 if (Aura* shield = me->GetAura(SPELL_HORDE_BOMBER_SHIELD))
                 {
                     uint32 const stacks = shield->GetStackAmount();
-                    uint32 const absorbed = CalculatePct(damage, stacks / 2);
+                    uint32 const absorbed = damage;
                     TC_LOG_INFO("scripts", "HordeBomber absorb: entry={} target={} stacks={} incoming={} absorbed={} source=AI", me->GetEntry(), me->GetEntry(), stacks, damage, absorbed);
                     damage -= absorbed;
                     shield->ModStackAmount(-1);
@@ -2286,7 +2286,7 @@ class spell_icecrown_horde_bomber_charge_shield : public SpellScript
     }
 };
 
-// 59288 - shield stacks reduce incoming damage; one stack is consumed per hit.
+// 59288 - one shield stack fully absorbs one incoming hit.
 class spell_icecrown_horde_bomber_shield : public AuraScript
 {
     PrepareAuraScript(spell_icecrown_horde_bomber_shield);
@@ -2321,7 +2321,7 @@ class spell_icecrown_horde_bomber_shield : public AuraScript
             return;
         }
 
-        absorbAmount = CalculatePct(damageInfo.GetDamage(), shield->GetStackAmount() / 2);
+        absorbAmount = damageInfo.GetDamage();
         TC_LOG_INFO("scripts", "HordeBomber absorb: entry={} target={} stacks={} incoming={} absorbed={}", bomber->GetEntry(), GetTarget()->GetEntry(), uint32(shield->GetStackAmount()), damageInfo.GetDamage(), absorbAmount);
         shield->ModStackAmount(-1);
     }
