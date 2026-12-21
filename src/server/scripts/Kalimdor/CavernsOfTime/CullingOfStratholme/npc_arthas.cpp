@@ -1181,8 +1181,17 @@ public:
                         instance->SetData(DATA_START_WAVES, 1);
                         break;
                     case EVENT_TOWN_HALL_REACHED:
-                        me->DespawnOrUnsummon();
-                        instance->SetData(DATA_REACH_TOWN_HALL, 1);
+                        if (GetCurrentProgress() == WAVES_DONE)
+                        {
+                            // Keep the same Arthas alive across the checkpoint handoff.
+                            events.Reset();
+                            _resumeMovement.Clear();
+                            _afterCombat = ACTION_NONE;
+                            me->GetMotionMaster()->MoveIdle();
+                            me->NearTeleportTo(ArthasPositions[ARTHAS_TOWN_HALL_POS]);
+                            me->SetHomePosition(ArthasPositions[ARTHAS_TOWN_HALL_POS]);
+                            instance->SetData(DATA_REACH_TOWN_HALL, 1);
+                        }
                         break;
                     case RP3_EVENT_RESIDENT_FACE:
                         if (Creature* infinite = me->FindNearestCreature(NPC_RESIDENT_INFINITE, 100.0f, true))
@@ -1382,8 +1391,17 @@ public:
                         me->GetMotionMaster()->MoveAlongSplineChain(RP4_POINTID_ARTHAS2, RP4_CHAIN_ARTHAS2, false);
                         break;
                     case RP4_EVENT_GAUNTLET_REACHED:
-                        me->DespawnOrUnsummon();
-                        instance->SetData(DATA_GAUNTLET_REACHED, 1);
+                        if (GetCurrentProgress() == GAUNTLET_TRANSITION)
+                        {
+                            // Keep the same Arthas alive across the checkpoint handoff.
+                            events.Reset();
+                            _resumeMovement.Clear();
+                            _afterCombat = ACTION_NONE;
+                            me->GetMotionMaster()->MoveIdle();
+                            me->NearTeleportTo(ArthasPositions[ARTHAS_GAUNTLET_POS]);
+                            me->SetHomePosition(ArthasPositions[ARTHAS_GAUNTLET_POS]);
+                            instance->SetData(DATA_GAUNTLET_REACHED, 1);
+                        }
                         break;
                     case RP4_EVENT_ARTHAS_MOVE:
                         me->GetMotionMaster()->MoveAlongSplineChain(RP4_POINTID_GAUNTLET1, RP4_CHAIN_GAUNTLET1, false);
