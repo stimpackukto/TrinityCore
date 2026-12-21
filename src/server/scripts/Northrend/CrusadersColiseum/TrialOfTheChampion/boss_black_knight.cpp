@@ -601,6 +601,8 @@ public:
         {
             if (uiType == 1)
             {
+                // EscortAI requires an explicitly loaded path before Start().
+                LoadPath((VEHICLE_BLACK_KNIGHT << 3) | 2); // waypoint_data: 283930
                 Start(false);
             }
             else if (uiType == 2)
