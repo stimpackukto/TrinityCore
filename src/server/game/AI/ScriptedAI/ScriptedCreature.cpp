@@ -748,7 +748,6 @@ void BossAI::_JustEngagedWith(Unit* who)
         // bosses do not respawn, check only on enter combat
         if (!instance->CheckRequiredBosses(_bossId, who->ToPlayer()))
         {
-			_bossEngageUnixTime = uint32(std::time(nullptr));
             EnterEvadeMode(EVADE_REASON_SEQUENCE_BREAK);
             return;
         }
@@ -758,6 +757,11 @@ void BossAI::_JustEngagedWith(Unit* who)
         // of raid size, damage dealt, or current threat.
         instance->BeginCombatParticipants(me);
     }
+
+    // Record the first valid combat engagement, never a rejected pull.
+    // _Reset() and _JustReachedHome() clear this for the next attempt.
+    if (_bossEngageUnixTime == 0)
+        _bossEngageUnixTime = uint32(std::time(nullptr));
 
     me->SetCombatPulseDelay(5);
     me->setActive(true);
