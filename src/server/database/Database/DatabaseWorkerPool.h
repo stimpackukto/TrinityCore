@@ -93,6 +93,9 @@ class DatabaseWorkerPool
         //! This method should only be used for queries that are only executed once, e.g during startup.
         void DirectExecute(char const* sql);
 
+        //! Execute a conditional write synchronously and verify the affected row count.
+        bool DirectExecuteAndCheckAffectedRows(char const* sql, uint64 expectedRows);
+
         //! Directly executes a one-way SQL operation in string format -with variable args-, that will block the calling thread until finished.
         //! This method should only be used for queries that are only executed once, e.g during startup.
         template<typename... Args>
