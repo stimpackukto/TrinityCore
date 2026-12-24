@@ -16,6 +16,7 @@
  */
 
 #include "Battleground.h"
+#include "BattlegroundIC.h"
 #include "Common.h"
 #include "Corpse.h"
 #include "GameTime.h"
@@ -417,6 +418,11 @@ void WorldSession::HandleMovementOpcode(OpcodeClient opcode, MovementInfo& movem
 
     if (!mover->movespline->Finalized())
         return;
+
+    if (plrMover)
+        if (BattlegroundIC* isle = BattlegroundIC::FindPersistentIsle(plrMover))
+            if (isle->RejectEnemyRegroupEntry(plrMover, movementInfo.pos))
+                return;
 
     // stop some emotes at player move
     if (plrMover && (plrMover->GetEmoteState() != 0))

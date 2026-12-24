@@ -973,8 +973,21 @@ class BattlegroundIC : public Battleground
         bool IsAllNodesControlledByTeam(uint32 team) const override;
 
         bool IsSpellAllowed(uint32 spellId, Player const* player) const override;
+        static BattlegroundIC* FindPersistentIsle(WorldObject const* object);
+        static TeamId GetRegroupTeam(Position const& position);
+        static bool IsRegroupCombatBlocked(WorldObject const* source, WorldObject const* target);
+        static bool IsFortressGate(uint32 entry);
+        bool RejectEnemyRegroupEntry(Player* player, Position const& destination);
+        void EnforceRegroupCreature(Creature* creature);
+        static constexpr uint32 RegroupNpcBase = 9246280;
+        static constexpr uint32 RegroupNpcCount = 8;
 
     private:
+        void UpdateRegroupAreas();
+        void SpawnRegroupNPCs();
+        bool LoadPersistentNodes();
+        void SavePersistentNode(uint8 index);
+
         uint32 closeFortressDoorsTimer;
         bool doorsClosed;
         uint32 docksTimer;

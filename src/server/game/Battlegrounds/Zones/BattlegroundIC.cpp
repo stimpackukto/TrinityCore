@@ -16,8 +16,12 @@
  */
 
 #include "BattlegroundIC.h"
-#include <limits>
 #include "BattlegroundPackets.h"
+#include "Config.h"
+#include "DatabaseEnv.h"
+#include "GameTime.h"
+#include "ObjectAccessor.h"
+#include "Chat.h"
 #include "GameObject.h"
 #include "Log.h"
 #include "Map.h"
@@ -26,6 +30,7 @@
 #include "Transport.h"
 #include "Vehicle.h"
 #include "WorldStatePackets.h"
+#include <algorithm>
 
 void BattlegroundICScore::BuildObjectivesBlock(WorldPackets::Battleground::PVPLogData_Player& playerData)
 {
@@ -35,7 +40,7 @@ void BattlegroundICScore::BuildObjectivesBlock(WorldPackets::Battleground::PVPLo
 BattlegroundIC::BattlegroundIC()
 {
     BgObjects.resize(MAX_NORMAL_GAMEOBJECTS_SPAWNS + MAX_AIRSHIPS_SPAWNS + MAX_HANGAR_TELEPORTERS_SPAWNS + MAX_FORTRESS_TELEPORTERS_SPAWNS + MAX_HANGAR_TELEPORTER_EFFECTS_SPAWNS + MAX_FORTRESS_TELEPORTER_EFFECTS_SPAWNS);
-    BgCreatures.resize(MAX_NORMAL_NPCS_SPAWNS + MAX_WORKSHOP_SPAWNS + MAX_DOCKS_SPAWNS + MAX_SPIRIT_GUIDES_SPAWNS + MAX_HANGAR_NPCS_SPAWNS);
+    BgCreatures.resize(MAX_NORMAL_NPCS_SPAWNS + MAX_WORKSHOP_SPAWNS + MAX_DOCKS_SPAWNS + MAX_SPIRIT_GUIDES_SPAWNS + MAX_HANGAR_NPCS_SPAWNS + RegroupNpcCount * 2);
 
     for (uint8 i = 0; i < 2; ++i)
         factionReinforcements[i] = MAX_REINFORCEMENTS;
@@ -68,10 +73,200 @@ void BattlegroundIC::HandlePlayerResurrect(Player* player)
         player->CastSpell(player, SPELL_OIL_REFINERY, true);
 }
 
+BattlegroundIC* BattlegroundIC::FindPersistentIsle(WorldObject const* object)
+{
+    if (!object || !object->IsInWorld() || object->GetMapId() != 628)
+        return nullptr;
+    if (BattlegroundMap* map = object->GetMap()->ToBattlegroundMap())
+        if (Battleground* bg = map->GetBG())
+            if (bg->IsPersistentIsle())
+                return static_cast<BattlegroundIC*>(bg);
+    return nullptr;
+}
+
+TeamId BattlegroundIC::GetRegroupTeam(Position const& position)
+{
+    // Bound the existing courtyards and ramparts, leaving high-altitude gunship transit open.
+    float const x = position.GetPositionX(), y = position.GetPositionY(), z = position.GetPositionZ();
+    if (z < 38.0f || z > 115.0f)
+        return TEAM_NEUTRAL;
+    if (x >= 180.0f && x <= 436.0f && y >= -924.0f && y <= -740.0f)
+        return TEAM_ALLIANCE;
+    if (x >= 1125.0f && x <= 1380.0f && y >= -880.0f && y <= -646.0f)
+        return TEAM_HORDE;
+    return TEAM_NEUTRAL;
+}
+
+bool BattlegroundIC::IsRegroupCombatBlocked(WorldObject const* source, WorldObject const* target)
+{
+    if (!source || !target || source == target)
+        return false;
+    BattlegroundIC* isle = FindPersistentIsle(target);
+    if (!isle || FindPersistentIsle(source) != isle)
+        return false;
+    return GetRegroupTeam(*source) != TEAM_NEUTRAL || GetRegroupTeam(*target) != TEAM_NEUTRAL;
+}
+
+bool BattlegroundIC::IsFortressGate(uint32 entry)
+{
+    switch (entry)
+    {
+        case GO_ALLIANCE_GATE_1: case GO_ALLIANCE_GATE_2: case GO_ALLIANCE_GATE_3:
+        case GO_HORDE_GATE_1: case GO_HORDE_GATE_2: case GO_HORDE_GATE_3:
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool BattlegroundIC::RejectEnemyRegroupEntry(Player* player, Position const& destination)
+{
+    TeamId const area = GetRegroupTeam(destination);
+    if (area == TEAM_NEUTRAL || area == player->GetTeamId() || player->IsBeingTeleported())
+        return false;
+    if (player->GetTransport() && (player->GetTransport() == gunshipAlliance || player->GetTransport() == gunshipHorde))
+        return false;
+
+    if (player->GetVehicle())
+        player->ExitVehicle();
+    Position const* start = GetTeamStartPosition(player->GetTeamId());
+    ChatHandler(player->GetSession()).SendSysMessage("상대 진영의 재정비 구역에는 진입할 수 없습니다.");
+    player->TeleportTo(GetMapId(), start->GetPositionX(), start->GetPositionY(), start->GetPositionZ(), start->GetOrientation());
+    return true;
+}
+
+void BattlegroundIC::EnforceRegroupCreature(Creature* creature)
+{
+    TeamId const area = GetRegroupTeam(*creature);
+    if (area == TEAM_NEUTRAL || creature->GetTransport() || !creature->IsAlive())
+        return;
+    Player* owner = creature->GetCharmerOrOwnerPlayerOrPlayerItself();
+    TeamId team = TEAM_NEUTRAL;
+    if (owner)
+        team = owner->GetTeamId();
+    else if (creature->GetFaction() == BG_IC_Factions[TEAM_ALLIANCE] || creature->GetEntry() == NPC_SEVEN_TH_LEGION_INFANTRY || creature->GetEntry() == NPC_HIGH_COMMANDER_HALFORD_WYRMBANE)
+        team = TEAM_ALLIANCE;
+    else if (creature->GetFaction() == BG_IC_Factions[TEAM_HORDE] || creature->GetEntry() == NPC_KOR_KRON_GUARD || creature->GetEntry() == NPC_OVERLORD_AGMAR)
+        team = TEAM_HORDE;
+    if (team == TEAM_NEUTRAL || team == area)
+        return;
+
+    if (Vehicle* kit = creature->GetVehicleKit())
+        kit->RemoveAllPassengers();
+    creature->CombatStop(true);
+    Position destination = creature->GetHomePosition();
+    if (owner || GetRegroupTeam(destination) == area)
+        destination = *GetTeamStartPosition(team);
+    creature->NearTeleportTo(destination);
+}
+
+void BattlegroundIC::UpdateRegroupAreas()
+{
+    for (auto const& entry : GetPlayers())
+    {
+        Player* player = ObjectAccessor::FindPlayer(entry.first);
+        if (!player || !player->IsInWorld() || player->GetMap() != GetBgMap() || player->IsBeingTeleported())
+            continue;
+        TeamId const area = GetRegroupTeam(*player);
+        if (area == TEAM_NEUTRAL)
+            continue;
+        if (area == player->GetTeamId())
+        {
+            if (player->IsInCombat())
+                player->CombatStop(true);
+            continue;
+        }
+        RejectEnemyRegroupEntry(player, *player);
+    }
+}
+
+void BattlegroundIC::SpawnRegroupNPCs()
+{
+    uint32 const firstSlot = BG_IC_NPC_SPIRIT_GUIDE_7 + 1;
+    for (uint32 team = TEAM_ALLIANCE; team <= TEAM_HORDE; ++team)
+    {
+        Position const& anchor = BG_IC_SpiritGuidePos[team == TEAM_ALLIANCE ? NODE_TYPE_GRAVEYARD_A : NODE_TYPE_GRAVEYARD_H];
+        for (uint32 role = 0; role < RegroupNpcCount; ++role)
+        {
+            float const x = anchor.GetPositionX() + (float(role % 4) - 1.5f) * 4.0f;
+            float const y = anchor.GetPositionY() + (role < 4 ? 7.0f : 11.0f);
+            float const ground = GetBgMap()->GetHeight(PHASEMASK_NORMAL, x, y, anchor.GetPositionZ() + 3.0f, true, 8.0f);
+            float const z = ground > anchor.GetPositionZ() - 4.0f && ground < anchor.GetPositionZ() + 3.0f ? ground : anchor.GetPositionZ();
+            uint32 const id = RegroupNpcBase + team * RegroupNpcCount + role;
+            if (Creature* npc = AddCreature(id, firstSlot + team * RegroupNpcCount + role, x, y, z, 4.71239f, TeamId(team), RESPAWN_ONE_DAY))
+            {
+                npc->SetFaction(BG_IC_Factions[team]);
+                npc->SetReactState(REACT_PASSIVE);
+                npc->SetUnitFlag(UNIT_FLAG_NON_ATTACKABLE);
+            }
+            else
+                TC_LOG_ERROR("bg.battleground", "Persistent Isle: regroup NPC {} missing; check the world SQL update.", id);
+        }
+    }
+}
+
+void BattlegroundIC::SavePersistentNode(uint8 index)
+{
+    if (!IsPersistentIsle() || index >= NODE_TYPE_GRAVEYARD_A)
+        return;
+    ICNodePoint const& node = nodePoint[index];
+    uint64 const deadline = node.needChange ? uint64(GameTime::GetGameTime()) + (node.timer + 999) / 1000 : 0;
+    CharacterDatabase.DirectPExecute(
+        "INSERT INTO custom_ioc_node_state (realm_id, bracket_id, node_id, node_state, previous_banner, capture_deadline) VALUES ({}, {}, {}, {}, {}, {}) "
+        "ON DUPLICATE KEY UPDATE node_state=VALUES(node_state), previous_banner=VALUES(previous_banner), capture_deadline=VALUES(capture_deadline)",
+        sConfigMgr->GetIntDefault("RealmID", 1), uint32(GetBracketId()), uint32(index), uint32(node.nodeState), node.last_entry, deadline);
+}
+
+bool BattlegroundIC::LoadPersistentNodes()
+{
+    QueryResult result = CharacterDatabase.PQuery(
+        "SELECT node_id, node_state, previous_banner, capture_deadline FROM custom_ioc_node_state WHERE realm_id={} AND bracket_id={}",
+        sConfigMgr->GetIntDefault("RealmID", 1), uint32(GetBracketId()));
+    if (!result)
+        return true;
+    do
+    {
+        Field* fields = result->Fetch();
+        uint32 const index = fields[0].GetUInt32();
+        uint32 const state = fields[1].GetUInt32();
+        if (index >= NODE_TYPE_GRAVEYARD_A || state < NODE_STATE_CONFLICT_A || state > NODE_STATE_CONTROLLED_H)
+            continue;
+        ICNodePoint& node = nodePoint[index];
+        uint32 const previous = fields[2].GetUInt32();
+        uint64 const deadline = fields[3].GetUInt64();
+        uint64 const now = uint64(GameTime::GetGameTime());
+        bool const contested = (state == NODE_STATE_CONFLICT_A || state == NODE_STATE_CONFLICT_H) && deadline > now;
+        node.faction = (state == NODE_STATE_CONFLICT_A || state == NODE_STATE_CONTROLLED_A) ? TEAM_ALLIANCE : TEAM_HORDE;
+        node.last_entry = previous == node.banners[BANNER_A_CONTROLLED] || previous == node.banners[BANNER_H_CONTROLLED]
+            ? previous : nodePointInitial[index].gameobject_entry;
+        node.gameobject_entry = node.banners[node.faction == TEAM_ALLIANCE
+            ? (contested ? BANNER_A_CONTESTED : BANNER_A_CONTROLLED)
+            : (contested ? BANNER_H_CONTESTED : BANNER_H_CONTROLLED)];
+        node.needChange = contested;
+        node.timer = contested ? uint32(std::min<uint64>(deadline - now, BANNER_STATE_CHANGE_TIME / 1000) * 1000) : BANNER_STATE_CHANGE_TIME;
+        GameObject* banner = GetBGObject(node.gameobject_type);
+        if (!banner)
+            return false;
+        Position const pos = *banner;
+        DelObject(node.gameobject_type);
+        if (!AddObject(node.gameobject_type, node.gameobject_entry, pos, 0, 0, 0, 0, RESPAWN_ONE_DAY))
+            return false;
+        GetBGObject(node.gameobject_type)->SetFaction(node.faction == TEAM_ALLIANCE ? BG_IC_Factions[1] : BG_IC_Factions[0]);
+        UpdateNodeWorldState(&node);
+        if (!contested)
+            HandleCapturedNodes(&node, false);
+        SavePersistentNode(uint8(index));
+    } while (result->NextRow());
+    return true;
+}
+
 void BattlegroundIC::PostUpdateImpl(uint32 diff)
 {
     if (GetStatus() != STATUS_IN_PROGRESS)
         return;
+
+    if (IsPersistentIsle())
+        UpdateRegroupAreas();
 
     if (!doorsClosed)
     {
@@ -84,12 +279,15 @@ void BattlegroundIC::PostUpdateImpl(uint32 diff)
             RemoveObjectFromWorld(BG_IC_GO_DOODAD_ND_HUMAN_GATE_CLOSEDFX_DOOR03);
             RemoveObjectFromWorld(BG_IC_GO_DOODAD_ND_WINTERORC_WALL_GATEFX_DOOR03);
 
-            GetBGObject(BG_IC_GO_ALLIANCE_GATE_1)->SetDestructibleState(GO_DESTRUCTIBLE_DAMAGED);
-            GetBGObject(BG_IC_GO_HORDE_GATE_1)->SetDestructibleState(GO_DESTRUCTIBLE_DAMAGED);
-            GetBGObject(BG_IC_GO_ALLIANCE_GATE_2)->SetDestructibleState(GO_DESTRUCTIBLE_DAMAGED);
-            GetBGObject(BG_IC_GO_HORDE_GATE_2)->SetDestructibleState(GO_DESTRUCTIBLE_DAMAGED);
-            GetBGObject(BG_IC_GO_ALLIANCE_GATE_3)->SetDestructibleState(GO_DESTRUCTIBLE_DAMAGED);
-            GetBGObject(BG_IC_GO_HORDE_GATE_3)->SetDestructibleState(GO_DESTRUCTIBLE_DAMAGED);
+            if (!IsPersistentIsle())
+            {
+                GetBGObject(BG_IC_GO_ALLIANCE_GATE_1)->SetDestructibleState(GO_DESTRUCTIBLE_DAMAGED);
+                GetBGObject(BG_IC_GO_HORDE_GATE_1)->SetDestructibleState(GO_DESTRUCTIBLE_DAMAGED);
+                GetBGObject(BG_IC_GO_ALLIANCE_GATE_2)->SetDestructibleState(GO_DESTRUCTIBLE_DAMAGED);
+                GetBGObject(BG_IC_GO_HORDE_GATE_2)->SetDestructibleState(GO_DESTRUCTIBLE_DAMAGED);
+                GetBGObject(BG_IC_GO_ALLIANCE_GATE_3)->SetDestructibleState(GO_DESTRUCTIBLE_DAMAGED);
+                GetBGObject(BG_IC_GO_HORDE_GATE_3)->SetDestructibleState(GO_DESTRUCTIBLE_DAMAGED);
+            }
 
             doorsClosed = true;
         } else closeFortressDoorsTimer -= diff;
@@ -185,7 +383,11 @@ void BattlegroundIC::PostUpdateImpl(uint32 diff)
                 float cords[4] = {banner->GetPositionX(), banner->GetPositionY(), banner->GetPositionZ(), banner->GetOrientation() };
 
                 DelObject(nodePoint[i].gameobject_type);
-                AddObject(nodePoint[i].gameobject_type, nodePoint[i].gameobject_entry, cords[0], cords[1], cords[2], cords[3], 0, 0, 0, 0, RESPAWN_ONE_DAY);
+                if (!AddObject(nodePoint[i].gameobject_type, nodePoint[i].gameobject_entry, cords[0], cords[1], cords[2], cords[3], 0, 0, 0, 0, RESPAWN_ONE_DAY))
+                {
+                    EndNow();
+                    return;
+                }
 
                 GetBGObject(nodePoint[i].gameobject_type)->SetFaction(nodePoint[i].faction == TEAM_ALLIANCE ? BG_IC_Factions[1] : BG_IC_Factions[0]);
 
@@ -199,6 +401,7 @@ void BattlegroundIC::PostUpdateImpl(uint32 diff)
 
                 nodePoint[i].needChange = false;
                 nodePoint[i].timer = BANNER_STATE_CHANGE_TIME;
+                SavePersistentNode(i);
             } else nodePoint[i].timer -= diff;
         }
     }
@@ -210,11 +413,12 @@ void BattlegroundIC::PostUpdateImpl(uint32 diff)
             if (nodePoint[i].nodeState == NODE_STATE_CONTROLLED_A ||
                 nodePoint[i].nodeState == NODE_STATE_CONTROLLED_H)
             {
-                // Avoid overflowing the reinforcement counter during long-running rounds.
-                if (!IsPersistentIsle() || factionReinforcements[nodePoint[i].faction] < std::numeric_limits<uint16>::max())
+                if (!IsPersistentIsle())
+                {
                     factionReinforcements[nodePoint[i].faction] += 1;
+                    UpdateWorldState((nodePoint[i].faction == TEAM_ALLIANCE ? BG_IC_ALLIANCE_RENFORT : BG_IC_HORDE_RENFORT), factionReinforcements[nodePoint[i].faction]);
+                }
                 RewardHonorToTeam(RESOURCE_HONOR_AMOUNT, nodePoint[i].faction == TEAM_ALLIANCE ? ALLIANCE : HORDE);
-                UpdateWorldState((nodePoint[i].faction == TEAM_ALLIANCE ? BG_IC_ALLIANCE_RENFORT : BG_IC_HORDE_RENFORT), factionReinforcements[nodePoint[i].faction]);
             }
         }
         resourceTimer = IC_RESOURCE_TIME;
@@ -273,7 +477,7 @@ void BattlegroundIC::RemovePlayer(Player* player, ObjectGuid /*guid*/, uint32 /*
 void BattlegroundIC::HandleAreaTrigger(Player* player, uint32 trigger)
 {
     // this is wrong way to implement these things. On official it done by gameobject spell cast.
-    if (GetStatus() != STATUS_IN_PROGRESS)
+    if (GetStatus() != STATUS_IN_PROGRESS || IsPersistentIsle())
         return;
 
     /// @hack: this spell should be cast by npc 22515 (World Trigger) and not by the player
@@ -295,10 +499,10 @@ void BattlegroundIC::HandleAreaTrigger(Player* player, uint32 trigger)
 
 void BattlegroundIC::FillInitialWorldStates(WorldPackets::WorldState::InitWorldStates& packet)
 {
-    packet.Worldstates.emplace_back(BG_IC_ALLIANCE_RENFORT_SET, 1);
-    packet.Worldstates.emplace_back(BG_IC_HORDE_RENFORT_SET, 1);
-    packet.Worldstates.emplace_back(BG_IC_ALLIANCE_RENFORT, factionReinforcements[TEAM_ALLIANCE]);
-    packet.Worldstates.emplace_back(BG_IC_HORDE_RENFORT, factionReinforcements[TEAM_HORDE]);
+    packet.Worldstates.emplace_back(BG_IC_ALLIANCE_RENFORT_SET, IsPersistentIsle() ? 0 : 1);
+    packet.Worldstates.emplace_back(BG_IC_HORDE_RENFORT_SET, IsPersistentIsle() ? 0 : 1);
+    packet.Worldstates.emplace_back(BG_IC_ALLIANCE_RENFORT, IsPersistentIsle() ? 0 : factionReinforcements[TEAM_ALLIANCE]);
+    packet.Worldstates.emplace_back(BG_IC_HORDE_RENFORT, IsPersistentIsle() ? 0 : factionReinforcements[TEAM_HORDE]);
 
     for (uint8 itr = 0; itr < MAX_FORTRESS_GATES_SPAWNS; ++itr)
     {
@@ -339,7 +543,7 @@ bool BattlegroundIC::SetupBattleground()
         }
     }
 
-    for (uint8 i = 2; i < MAX_NORMAL_NPCS_SPAWNS; ++i)
+    for (uint8 i = IsPersistentIsle() ? 0 : 2; i < MAX_NORMAL_NPCS_SPAWNS; ++i)
     {
         if (!AddCreature(BG_IC_NpcSpawnlocs[i].entry, BG_IC_NpcSpawnlocs[i].type, BG_IC_NpcSpawnlocs[i].x, BG_IC_NpcSpawnlocs[i].y, BG_IC_NpcSpawnlocs[i].z, BG_IC_NpcSpawnlocs[i].o, BG_IC_NpcSpawnlocs[i].team, RESPAWN_ONE_DAY))
         {
@@ -375,6 +579,21 @@ bool BattlegroundIC::SetupBattleground()
     for (uint8 i = BG_IC_NPC_KEEP_CANNON_13; i <= BG_IC_NPC_KEEP_CANNON_24; ++i)
         GetBGCreature(i)->SetFaction(BG_IC_Factions[1]);
 
+    if (IsPersistentIsle())
+    {
+        for (uint32 i : { BG_IC_NPC_OVERLORD_AGMAR, BG_IC_NPC_HIGH_COMMANDER_HALFORD_WYRMBANE })
+            if (Creature* commander = GetBGCreature(i))
+            {
+                commander->SetReactState(REACT_PASSIVE);
+                commander->SetUnitFlag(UNIT_FLAG_NON_ATTACKABLE);
+            }
+        GetBGObject(BG_IC_GO_ALLIANCE_BANNER)->SetFlag(GO_FLAG_NOT_SELECTABLE);
+        GetBGObject(BG_IC_GO_HORDE_BANNER)->SetFlag(GO_FLAG_NOT_SELECTABLE);
+        SpawnRegroupNPCs();
+        if (!LoadPersistentNodes())
+            return false;
+    }
+
     // correcting spawn time for keeps bombs
     for (uint8 i = BG_IC_GO_HUGE_SEAFORIUM_BOMBS_A_1; i < BG_IC_GO_HUGE_SEAFORIUM_BOMBS_H_4; ++i)
         GetBGObject(i)->SetRespawnTime(10);
@@ -388,12 +607,12 @@ void BattlegroundIC::HandleKillUnit(Creature* unit, Player* killer)
        return;
 
     uint32 entry = unit->GetEntry();
-    if (entry == NPC_HIGH_COMMANDER_HALFORD_WYRMBANE)
+    if (!IsPersistentIsle() && entry == NPC_HIGH_COMMANDER_HALFORD_WYRMBANE)
     {
         RewardHonorToTeam(WINNER_HONOR_AMOUNT, HORDE);
         EndBattleground(HORDE);
     }
-    else if (entry == NPC_OVERLORD_AGMAR)
+    else if (!IsPersistentIsle() && entry == NPC_OVERLORD_AGMAR)
     {
         RewardHonorToTeam(WINNER_HONOR_AMOUNT, ALLIANCE);
         EndBattleground(ALLIANCE);
@@ -401,7 +620,7 @@ void BattlegroundIC::HandleKillUnit(Creature* unit, Player* killer)
 
     //Achievement Mowed Down
     // TO-DO: This should be done on the script of each vehicle of the BG.
-    if (unit->IsVehicle())
+    if (unit->IsVehicle() && killer)
         killer->CastSpell(killer, SPELL_DESTROYED_VEHICLE_ACHIEVEMENT, true);
 }
 
@@ -411,6 +630,8 @@ void BattlegroundIC::HandleKillPlayer(Player* player, Player* killer)
         return;
 
     Battleground::HandleKillPlayer(player, killer);
+    if (IsPersistentIsle())
+        return;
 
     factionReinforcements[player->GetTeamId()] -= 1;
 
@@ -426,8 +647,8 @@ void BattlegroundIC::EventPlayerClickedOnFlag(Player* player, GameObject* target
     if (GetStatus() != STATUS_IN_PROGRESS)
         return;
 
-    // All the node points are iterated to find the clicked one
-    for (uint8 i = 0; i < MAX_NODE_TYPES; ++i)
+    uint8 const nodeLimit = IsPersistentIsle() ? NODE_TYPE_GRAVEYARD_A : MAX_NODE_TYPES;
+    for (uint8 i = 0; i < nodeLimit; ++i)
     {
         if (nodePoint[i].gameobject_entry == target_obj->GetEntry())
         {
@@ -439,7 +660,8 @@ void BattlegroundIC::EventPlayerClickedOnFlag(Player* player, GameObject* target
 
             // we set the new settings of the nodePoint
             nodePoint[i].faction = player->GetTeamId();
-            nodePoint[i].last_entry = nodePoint[i].gameobject_entry;
+            if (!IsPersistentIsle() || !nodePoint[i].needChange)
+                nodePoint[i].last_entry = nodePoint[i].gameobject_entry;
             nodePoint[i].gameobject_entry = nextBanner;
 
             // this is just needed if the next banner is grey
@@ -448,7 +670,8 @@ void BattlegroundIC::EventPlayerClickedOnFlag(Player* player, GameObject* target
                 nodePoint[i].timer = BANNER_STATE_CHANGE_TIME; // 1 minute for last change (real faction banner)
                 nodePoint[i].needChange = true;
 
-                RelocateDeadPlayers(BgCreatures[BG_IC_NPC_SPIRIT_GUIDE_1 + uint32(nodePoint[i].nodeType) - 2]);
+                if (!IsPersistentIsle() || (nodePoint[i].nodeType != NODE_TYPE_REFINERY && nodePoint[i].nodeType != NODE_TYPE_QUARRY))
+                    RelocateDeadPlayers(BgCreatures[BG_IC_NPC_SPIRIT_GUIDE_1 + uint32(nodePoint[i].nodeType) - 2]);
 
                 // if we are here means that the point has been lost, or it is the first capture
 
@@ -490,12 +713,17 @@ void BattlegroundIC::EventPlayerClickedOnFlag(Player* player, GameObject* target
             if (!AddObject(nodePoint[i].gameobject_type, nodePoint[i].gameobject_entry, cords[0], cords[1], cords[2], cords[3], 0, 0, 0, 0, RESPAWN_ONE_DAY))
             {
                 TC_LOG_ERROR("bg.battleground", "Isle of Conquest: There was an error spawning a banner (type: {}, entry: {}). Isle of Conquest BG cancelled.", nodePoint[i].gameobject_type, nodePoint[i].gameobject_entry);
-                EndBattleground(0);
+                if (IsPersistentIsle())
+                    EndNow();
+                else
+                    EndBattleground(0);
+                return;
             }
 
             GetBGObject(nodePoint[i].gameobject_type)->SetFaction(nodePoint[i].faction == TEAM_ALLIANCE ? BG_IC_Factions[1] : BG_IC_Factions[0]);
 
             UpdateNodeWorldState(&nodePoint[i]);
+            SavePersistentNode(i);
             // we dont need iterating if we are here
             // If the needChange bool was set true, we will handle the rest in the Update Map function.
             return;
@@ -545,8 +773,12 @@ uint32 BattlegroundIC::GetNextBanner(ICNodePoint* node, uint32 team, bool return
         return node->banners[(team == TEAM_ALLIANCE ? BANNER_A_CONTESTED : BANNER_H_CONTESTED)];
 
     // If the actual banner is the grey faction banner, we must return the previous banner
-    if (node->gameobject_entry == node->banners[BANNER_A_CONTESTED] || node->banners[BANNER_H_CONTESTED])
+    if (node->gameobject_entry == node->banners[BANNER_A_CONTESTED] || node->gameobject_entry == node->banners[BANNER_H_CONTESTED])
+    {
+        if (IsPersistentIsle() && node->last_entry == nodePointInitial[node->nodeType].gameobject_entry)
+            return node->banners[team == TEAM_ALLIANCE ? BANNER_A_CONTESTED : BANNER_H_CONTESTED];
         return node->last_entry;
+    }
 
     // we should never be here...
     TC_LOG_ERROR("bg.battleground", "Isle Of Conquest: Unexpected return in GetNextBanner function");
@@ -799,6 +1031,8 @@ void BattlegroundIC::HandleCapturedNodes(ICNodePoint* node, bool recapture)
 
 void BattlegroundIC::DestroyGate(Player* player, GameObject* go)
 {
+    if (IsPersistentIsle())
+        return;
     GateStatus[GetGateIDFromEntry(go->GetEntry())] = BG_IC_GATE_DESTROYED;
     uint32 uws_open = GetWorldStateFromGateEntry(go->GetEntry(), true);
     uint32 uws_close = GetWorldStateFromGateEntry(go->GetEntry(), false);
@@ -871,7 +1105,7 @@ WorldSafeLocsEntry const* BattlegroundIC::GetClosestGraveyard(Player* player)
     // Is there any occupied node for this team?
     std::vector<uint8> nodes;
     for (uint8 i = 0; i < MAX_NODE_TYPES; ++i)
-        if (nodePoint[i].faction == player->GetTeamId())
+        if (nodePoint[i].faction == player->GetTeamId() && (!IsPersistentIsle() || nodePoint[i].nodeState == (teamIndex == TEAM_ALLIANCE ? NODE_STATE_CONTROLLED_A : NODE_STATE_CONTROLLED_H)))
             nodes.push_back(i);
 
     WorldSafeLocsEntry const* good_entry = nullptr;
@@ -907,13 +1141,14 @@ bool BattlegroundIC::IsAllNodesControlledByTeam(uint32 team) const
 {
     uint32 count = 0;
     ICNodeState controlledState = team == ALLIANCE ? NODE_STATE_CONTROLLED_A : NODE_STATE_CONTROLLED_H;
-    for (int i = 0; i < NODE_TYPE_WORKSHOP; ++i)
+    int const nodeLimit = IsPersistentIsle() ? NODE_TYPE_GRAVEYARD_A : NODE_TYPE_WORKSHOP;
+    for (int i = 0; i < nodeLimit; ++i)
     {
         if (nodePoint[i].nodeState == controlledState)
             ++count;
     }
 
-    return count == NODE_TYPE_WORKSHOP;
+    return count == uint32(nodeLimit);
 }
 
 bool BattlegroundIC::IsSpellAllowed(uint32 spellId, Player const* player) const

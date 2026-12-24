@@ -17,6 +17,8 @@
 
 #include "ScriptMgr.h"
 #include "BattlegroundIC.h"
+#include "Chat.h"
+#include "ScriptedGossip.h"
 #include "GameObject.h"
 #include "Map.h"
 #include "MotionMaster.h"
@@ -257,8 +259,54 @@ class spell_ioc_seaforium_blast_credit : public SpellScript
     }
 };
 
+// The medic and operations officer are available only in the player's own regroup area.
+struct npc_ioc_regroup_service : public ScriptedAI
+{
+    npc_ioc_regroup_service(Creature* creature) : ScriptedAI(creature) { }
+
+    bool OnGossipHello(Player* player) override
+    {
+        BattlegroundIC* isle = BattlegroundIC::FindPersistentIsle(player);
+        if (!isle || BattlegroundIC::GetRegroupTeam(*player) != player->GetTeamId()
+            || me->GetFaction() != BG_IC_Factions[player->GetTeamId()])
+            return false;
+
+        uint32 const role = (me->GetEntry() - BattlegroundIC::RegroupNpcBase) % BattlegroundIC::RegroupNpcCount;
+        ChatHandler chat(player->GetSession());
+        if (role == 4)
+        {
+            if (player->IsAlive() && !player->IsInCombat())
+            {
+                player->SetFullHealth();
+                player->ResetAllPowers();
+                chat.SendSysMessage("재정비가 완료되었습니다.");
+            }
+            else
+                chat.SendSysMessage("생존 및 비전투 상태에서만 재정비를 받을 수 있습니다.");
+        }
+        else if (role == 7)
+        {
+            static char const* const names[] = { "정제소", "채석장", "부두", "격납고", "작업장" };
+            static char const* const states[] = { "중립", "얼라이언스 점령 중", "호드 점령 중", "얼라이언스 점령", "호드 점령" };
+            chat.SendSysMessage("정복의 섬 — 전략 거점 현황");
+            for (uint8 i = 0; i < NODE_TYPE_GRAVEYARD_A; ++i)
+            {
+                uint32 const state = isle->GetNodeState(i);
+                std::string const message = std::string(names[i]) + ": " + (state <= NODE_STATE_CONTROLLED_H ? states[state] : "확인 불가");
+                chat.SendSysMessage(message.c_str());
+            }
+        }
+        else
+            return false;
+
+        CloseGossipMenuFor(player);
+        return true;
+    }
+};
+
 void AddSC_isle_of_conquest()
 {
+    RegisterCreatureAI(npc_ioc_regroup_service);
     RegisterCreatureAI(npc_four_car_garage);
     RegisterCreatureAI(npc_ioc_gunship_captain);
     RegisterSpellScript(spell_ioc_gunship_portal);

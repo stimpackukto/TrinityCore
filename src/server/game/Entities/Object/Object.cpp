@@ -18,6 +18,7 @@
 #include "Object.h"
 #include "BattlefieldMgr.h"
 #include "Battleground.h"
+#include "BattlegroundIC.h"
 #include "CellImpl.h"
 #include "CinematicMgr.h"
 #include "Common.h"
@@ -2860,6 +2861,8 @@ bool WorldObject::IsValidAttackTarget(WorldObject const* target, SpellInfo const
 
     // some positive spells can be casted at hostile target
     bool isPositiveSpell = bySpell && bySpell->IsPositive();
+    if (!isPositiveSpell && BattlegroundIC::IsRegroupCombatBlocked(this, target))
+        return false;
 
     // can't attack self (spells can, attribute check)
     if (!bySpell && this == target)

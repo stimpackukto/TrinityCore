@@ -17,6 +17,7 @@
 
 #include "GameObject.h"
 #include "Battleground.h"
+#include "BattlegroundIC.h"
 #include "CellImpl.h"
 #include "Containers.h"
 #include "Creature.h"
@@ -2489,6 +2490,9 @@ void GameObject::ModifyHealth(int32 change, WorldObject* attackerOrHealer /*= nu
     if (!m_goValue.Building.MaxHealth || !change)
         return;
 
+    if (change < 0 && BattlegroundIC::IsFortressGate(GetEntry()) && BattlegroundIC::FindPersistentIsle(this))
+        return;
+
     // prevent double destructions of the same object
     if (change < 0 && !m_goValue.Building.Health)
         return;
@@ -2533,6 +2537,8 @@ void GameObject::ModifyHealth(int32 change, WorldObject* attackerOrHealer /*= nu
 
 void GameObject::SetDestructibleState(GameObjectDestructibleState state, WorldObject* attackerOrHealer /*= nullptr*/, bool setHealth /*= false*/)
 {
+    if (state != GO_DESTRUCTIBLE_INTACT && BattlegroundIC::IsFortressGate(GetEntry()) && BattlegroundIC::FindPersistentIsle(this))
+        return;
     // the user calling this must know he is already operating on destructible gameobject
     ASSERT(GetGoType() == GAMEOBJECT_TYPE_DESTRUCTIBLE_BUILDING);
 

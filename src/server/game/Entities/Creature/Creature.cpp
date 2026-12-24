@@ -16,6 +16,7 @@
  */
 
 #include "Creature.h"
+#include "BattlegroundIC.h"
 #include "BattlegroundMgr.h"
 #include "CellImpl.h"
 #include "CombatPackets.h"
@@ -674,6 +675,9 @@ void Creature::SetPhaseMask(uint32 newPhaseMask, bool update)
 
 void Creature::Update(uint32 diff)
 {
+    if (BattlegroundIC* isle = BattlegroundIC::FindPersistentIsle(this))
+        isle->EnforceRegroupCreature(this);
+
     if (IsAIEnabled() && m_triggerJustAppeared && m_deathState != DEAD)
     {
         if (m_respawnCompatibilityMode && m_vehicleKit)
