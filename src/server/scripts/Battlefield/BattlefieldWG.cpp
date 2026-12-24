@@ -51,6 +51,7 @@
 #include <cmath>
 #include "CellImpl.h"
 #include "GridNotifiers.h"
+#include <algorithm>
 #include <cmath>
 #include <list>
 
@@ -2611,8 +2612,11 @@ void BattlefieldWG::OnCreatureCreate(Creature* creature)
     }
 }
 
-void BattlefieldWG::OnCreatureRemove(Creature* /*creature*/)
+void BattlefieldWG::OnCreatureRemove(Creature* creature)
 {
+    if (creature && creature->GetEntry() == NPC_WG_CUSTOM_SIEGE_ELITE_DEMOLISHER)
+        RemoveWintergraspWorkshopSiegeGuid(creature->GetGUID());
+
 /* possibly can be used later
     if (IsWarTime())
     {
@@ -4224,6 +4228,7 @@ void BattlefieldWG::SpawnSingleEliteDemolisher()
             // 지우면 실제 필드에 남아 있는데 카운트만 줄어들어 무한 생산된다.
             if (creature && !creature->IsAlive())
             {
+                itr = siegeList.erase(itr);
                 creature->CombatStop(true);
                 creature->AttackStop();
                 creature->SetTarget(ObjectGuid::Empty);
@@ -4231,8 +4236,6 @@ void BattlefieldWG::SpawnSingleEliteDemolisher()
                 creature->RemoveAllAuras();
                 creature->SetRespawnTime(0);
                 creature->RemoveFromWorld();
-
-                itr = siegeList.erase(itr);
                 continue;
             }
 
@@ -4250,7 +4253,7 @@ void BattlefieldWG::SpawnSingleEliteDemolisher()
             continue;
 
         elite->SetFaction(WintergraspFaction[GetAttackerTeam()]);
-        elite->SetReactState(REACT_AGGRESSIVE);
+        elite->SetReactState(REACT_PASSIVE);
         elite->SetRespawnTime(0);
         elite->SetHomePosition(spawnPos);
 
@@ -4290,7 +4293,9 @@ void BattlefieldWG::RemoveSingleEliteDemolisher()
     // 1) 추적 중인 공성차 제거
     for (uint8 i = 0; i < WG_MAX_WORKSHOP; ++i)
     {
-        std::vector<ObjectGuid>& siegeList = WGWorkshopSiegeGuids[i];
+        // Detach the list first: OnCreatureRemove also removes tracked GUIDs.
+        std::vector<ObjectGuid> siegeList;
+        siegeList.swap(WGWorkshopSiegeGuids[i]);
 
         for (ObjectGuid const& guid : siegeList)
         {
@@ -4306,7 +4311,6 @@ void BattlefieldWG::RemoveSingleEliteDemolisher()
             }
         }
 
-        siegeList.clear();
     }
 
     // 2) GUID 추적에서 빠진 필드 공성차도 제거
@@ -4438,6 +4442,10 @@ public:
         uint32 CurrentPathPoint = 0;
         bool IsMovingPath = false;
         bool PathFinished = false;
+        uint32 PathMoveCheckTimer = 0;
+        float LastPathCheckX = 0.0f;
+        float LastPathCheckY = 0.0f;
+        float LastPathCheckZ = 0.0f;
 
         // ------------------------------------------------------------
         // 어느 정비창에서 나온 공성전차인지 저장
@@ -4494,70 +4502,6 @@ public:
         }
 
         // ------------------------------------------------------------
-        // 겨울손아귀 차량 entry 확인
-        // ------------------------------------------------------------
-        static bool IsWintergraspVehicleEntry(uint32 entry)
-        {
-            switch (entry)
-            {
-                case NPC_WINTERGRASP_CATAPULT:
-                case NPC_WINTERGRASP_DEMOLISHER:
-                case NPC_WINTERGRASP_SIEGE_ENGINE_ALLIANCE:
-                case NPC_WINTERGRASP_SIEGE_ENGINE_HORDE:
-                case NPC_WG_CUSTOM_SIEGE_ELITE_DEMOLISHER:
-                    return true;
-                default:
-                    break;
-            }
-
-            return false;
-        }
-
-        // ------------------------------------------------------------
-        // 유닛의 겨울손아귀 팀 확인
-        // ------------------------------------------------------------
-        TeamId GetWintergraspUnitTeam(Unit* unit) const
-        {
-            if (!unit)
-                return TEAM_NEUTRAL;
-
-            if (Player* player = unit->ToPlayer())
-                return player->GetTeamId();
-
-            Creature* creature = unit->ToCreature();
-            if (!creature)
-                return TEAM_NEUTRAL;
-
-            switch (creature->GetEntry())
-            {
-                case NPC_WINTERGRASP_SIEGE_ENGINE_ALLIANCE:
-                    return TEAM_ALLIANCE;
-
-                case NPC_WINTERGRASP_SIEGE_ENGINE_HORDE:
-                    return TEAM_HORDE;
-
-                default:
-                    break;
-            }
-
-            if (creature->HasAura(SPELL_ALLIANCE_FLAG))
-                return TEAM_ALLIANCE;
-
-            if (creature->HasAura(SPELL_HORDE_FLAG))
-                return TEAM_HORDE;
-
-            uint32 faction = creature->GetFaction();
-
-            if (faction == WintergraspFaction[TEAM_ALLIANCE])
-                return TEAM_ALLIANCE;
-
-            if (faction == WintergraspFaction[TEAM_HORDE])
-                return TEAM_HORDE;
-
-            return TEAM_NEUTRAL;
-        }
-
-        // ------------------------------------------------------------
         // 유닛 시야 검사
         // ------------------------------------------------------------
         bool CanSeeUnitForSpell(Unit* target) const
@@ -4582,109 +4526,25 @@ public:
             return true;
         }
 
-        // ------------------------------------------------------------
-		// 공성전차가 감지하면 안 되는 유저 상태
-		// - 은신
-		// - 죽은척하기
-		// ------------------------------------------------------------
-		bool IsHiddenOrFeignDeathUnit(Unit* target) const
-		{
-			if (!target)
-				return true;
-
-			if (target->HasAuraType(SPELL_AURA_MOD_STEALTH))
-				return true;
-
-			if (target->HasAuraType(SPELL_AURA_FEIGN_DEATH))
-				return true;
-
-			return false;
-}
-
-        // ------------------------------------------------------------
-		// 적 유닛인지 확인
-		// - 겨울손아귀 팀이 확실하면 팀 기준으로 판단
-		// - 팀 판정이 안 되는 필드 NPC는 실제 hostile/reaction 기준으로 판단
-		// ------------------------------------------------------------
-		bool IsEnemyWintergraspUnit(Unit* target)
-		{
-			if (!target)
-				return false;
-
-			if (target == me)
-				return false;
-
-			TeamId myTeam = GetWintergraspUnitTeam(me);
-			TeamId targetTeam = GetWintergraspUnitTeam(target);
-
-			if ((myTeam == TEAM_ALLIANCE || myTeam == TEAM_HORDE) &&
-				(targetTeam == TEAM_ALLIANCE || targetTeam == TEAM_HORDE))
-				return myTeam != targetTeam;
-
-			if (me->IsValidAttackTarget(target))
-				return true;
-
-			if (Creature* creature = target->ToCreature())
-			{
-				if (creature->GetEntry() == NPC_WINTERGRASP_TOWER_CANNON)
-					return false;
-
-				if (creature->GetEntry() == 7527)
-					return false;
-
-				if (me->IsHostileTo(creature) || creature->IsHostileTo(me))
-					return true;
-
-				if (me->GetReactionTo(creature) <= REP_HOSTILE || creature->GetReactionTo(me) <= REP_HOSTILE)
-					return true;
-			}
-
-			return false;
-		}
-
-        // ------------------------------------------------------------
-        // NPC 공격 가능 상태로 정리
-        // 차량/NPC가 NPC 공격을 못 받는 플래그가 있으면 제거한다.
-        // 포탑은 CanAttackTarget()에서 이미 제외된다.
-        // ------------------------------------------------------------
-        void PrepareTargetCreatureForNpcAttack(Unit* target)
+        // Only players who can be attacked by the invading faction are valid unit targets.
+        bool IsHiddenOrFeignDeathUnit(Unit const* target) const
         {
-            if (!target)
-                return;
-
-            Creature* creature = target->ToCreature();
-            if (!creature)
-                return;
-
-            creature->RemoveUnitFlag(UNIT_FLAG_NON_ATTACKABLE);
-            creature->RemoveUnitFlag(UNIT_FLAG_PACIFIED);
-            creature->RemoveUnitFlag(UNIT_FLAG_IMMUNE_TO_NPC);
+            return !target || target->HasAuraType(SPELL_AURA_MOD_STEALTH) ||
+                target->HasAuraType(SPELL_AURA_MOD_INVISIBILITY) ||
+                target->HasAuraType(SPELL_AURA_FEIGN_DEATH);
         }
 
-        // ------------------------------------------------------------
-        // 유닛 공격 우선순위
-        // 1순위: 차량
-        // 2순위: 유저
-        // 3순위: 일반 NPC
-        // 포탑은 대상에서 제외하므로 여기서 처리하지 않는다.
-        // ------------------------------------------------------------
-        uint32 GetTargetPriority(Unit* target) const
+        bool IsEnemyWintergraspPlayer(Unit* target) const
         {
-            if (!target)
-                return 100;
+            Player* player = target ? target->ToPlayer() : nullptr;
+            Battlefield* wg = sBattlefieldMgr->GetBattlefieldByBattleId(BATTLEFIELD_BATTLEID_WG);
+            if (!player || !wg || !wg->IsWarTime() || !player->IsInWorld() ||
+                !player->IsAlive() || player->IsGameMaster() || player->GetZoneId() != wg->GetZoneId())
+                return false;
 
-            if (Creature* creature = target->ToCreature())
-            {
-                if (IsWintergraspVehicleEntry(creature->GetEntry()))
-                    return 1;
-
-                return 3;
-            }
-
-            if (target->ToPlayer())
-                return 2;
-
-            return 5;
+            return me->GetFaction() == WintergraspFaction[wg->GetAttackerTeam()] &&
+                player->GetTeamId() == wg->GetDefenderTeam() &&
+                !IsHiddenOrFeignDeathUnit(player) && me->IsValidAttackTarget(player);
         }
 
         // ------------------------------------------------------------
@@ -4840,55 +4700,12 @@ public:
             CurrentUnitCastFailCount = 0;
         }
 
-        // ------------------------------------------------------------
-        // 유닛 공격 가능 여부
-        // 이동 중 자동 공격 대상:
-        // - 차량
-        // - 일반 NPC
-        // - 유저
-        //
-        // 제외 대상:
-        // - 겨울손아귀 포탑
-        // ------------------------------------------------------------
+        // Unit targeting is separate from the fixed destructible-building stages.
         bool CanAttackTarget(Unit* target)
         {
-            if (!target)
-                return false;
-
-            if (IsUnitTargetIgnored(target))
-                return false;
-
-            if (target == me)
-                return false;
-
-            if (!target->IsAlive())
-                return false;
-
-			if (IsHiddenOrFeignDeathUnit(target))
-                return false;
-
-            // 포탑은 공성차 공격대상에서 완전히 제외
-            if (Creature* creature = target->ToCreature())
-            {
-                if (creature->GetEntry() == NPC_WINTERGRASP_TOWER_CANNON)
-                    return false;
-
-				if (creature->GetEntry() == 7527)
-					return false;
-            }
-
-            PrepareTargetCreatureForNpcAttack(target);
-
-            if (!IsEnemyWintergraspUnit(target))
-                return false;
-
-            if (!me->IsWithinDistInMap(target, float(WG_ELITE_DEMOLISHER_TARGET_RANGE)))
-                return false;
-
-            if (!CanSeeUnitForSpell(target))
-                return false;
-
-            return true;
+            return IsEnemyWintergraspPlayer(target) && !IsUnitTargetIgnored(target) &&
+                me->IsWithinDistInMap(target, float(WG_ELITE_DEMOLISHER_TARGET_RANGE)) &&
+                CanSeeUnitForSpell(target);
         }
 
         // ------------------------------------------------------------
@@ -5076,18 +4893,10 @@ public:
             if (targets.empty())
                 return nullptr;
 
-            targets.sort([this](Unit* left, Unit* right)
+            return *std::min_element(targets.begin(), targets.end(), [this](Unit* left, Unit* right)
             {
-                uint32 leftPriority = GetTargetPriority(left);
-                uint32 rightPriority = GetTargetPriority(right);
-
-                if (leftPriority != rightPriority)
-                    return leftPriority < rightPriority;
-
                 return me->GetDistance(left) < me->GetDistance(right);
             });
-
-            return targets.front();
         }
 
         // ------------------------------------------------------------
@@ -5161,6 +4970,10 @@ public:
 			me->UpdateGroundPositionZ(moveX, moveY, moveZ);
 
 			IsMovingPath = true;
+            PathMoveCheckTimer = 5 * IN_MILLISECONDS;
+            LastPathCheckX = me->GetPositionX();
+            LastPathCheckY = me->GetPositionY();
+            LastPathCheckZ = me->GetPositionZ();
 
 			me->AttackStop();
 			me->SetTarget(ObjectGuid::Empty);
@@ -5188,6 +5001,34 @@ public:
             MoveToCurrentPathPoint();
         }
 
+        // Retry the same waypoint if movement is lost or stalls; never skip a wall stage.
+        void CheckPathProgress(uint32 diff)
+        {
+            if (!IsMovingPath || PathFinished)
+                return;
+
+            if (PathMoveCheckTimer > diff)
+            {
+                PathMoveCheckTimer -= diff;
+                return;
+            }
+
+            PathMoveCheckTimer = 5 * IN_MILLISECONDS;
+            float dx = me->GetPositionX() - LastPathCheckX;
+            float dy = me->GetPositionY() - LastPathCheckY;
+            float dz = me->GetPositionZ() - LastPathCheckZ;
+            if (me->GetMotionMaster()->GetCurrentMovementGeneratorType() != POINT_MOTION_TYPE ||
+                dx * dx + dy * dy + dz * dz < 0.25f)
+            {
+                MoveToCurrentPathPoint();
+                return;
+            }
+
+            LastPathCheckX = me->GetPositionX();
+            LastPathCheckY = me->GetPositionY();
+            LastPathCheckZ = me->GetPositionZ();
+        }
+
         // ------------------------------------------------------------
         // 성벽 오브젝트를 현재 대상으로 설정
         // ------------------------------------------------------------
@@ -5212,15 +5053,6 @@ public:
         // ------------------------------------------------------------
         void SetUnitTarget(Unit* target)
         {
-            if (!target)
-                return;
-
-            CurrentTargetGuid = target->GetGUID();
-            CurrentGameObjectTargetGuid = ObjectGuid::Empty;
-            CurrentTargetType = WG_ELITE_TARGET_UNIT;
-
-            ResetUnitCastFailCount();
-
             AttackStart(target);
         }
 
@@ -5322,7 +5154,7 @@ public:
         // ------------------------------------------------------------
         // 웨이포인트 도착 처리
         // 여기서 성벽 공격 포인트인지 확인한다.
-        // 성벽 공격 포인트면 유저/NPC보다 성벽을 먼저 처리한다.
+        // 성벽 공격 포인트면 적 플레이어보다 성벽을 먼저 처리한다.
         // ------------------------------------------------------------
         void MovementInform(uint32 type, uint32 id) override
         {
@@ -5388,7 +5220,7 @@ public:
 
             CurrentPath = GetEliteDemolisherPathByWorkshopId(WorkshopId);
 
-            me->SetReactState(REACT_AGGRESSIVE);
+            me->SetReactState(REACT_PASSIVE);
             me->SetWalk(false);
             me->AttackStop();
             me->SetTarget(ObjectGuid::Empty);
@@ -5430,18 +5262,22 @@ public:
         // ------------------------------------------------------------
         // 유닛 공격 시작
         // ------------------------------------------------------------
+        // Suppress core proximity aggro; the explicit search below owns targeting.
+        void MoveInLineOfSight(Unit* /*who*/) override { }
+
         void AttackStart(Unit* target) override
         {
-            if (!CanAttackTarget(target))
+            if (FixedStructureStageActive || CurrentTargetType == WG_ELITE_TARGET_GAMEOBJECT || !CanAttackTarget(target))
                 return;
+
+            ResetUnitCastFailCount();
 
             CurrentTargetGuid = target->GetGUID();
             CurrentGameObjectTargetGuid = ObjectGuid::Empty;
             CurrentTargetType = WG_ELITE_TARGET_UNIT;
 
-            PrepareTargetCreatureForNpcAttack(target);
 
-            me->SetReactState(REACT_AGGRESSIVE);
+            me->SetReactState(REACT_PASSIVE);
             me->SetInCombatWith(target);
             target->SetInCombatWith(me);
 
@@ -5467,37 +5303,35 @@ public:
         // ------------------------------------------------------------
         // 유닛 원거리 공격
         // ------------------------------------------------------------
-        void CastRangedSpell(Unit* target)
+        SpellCastResult CastRangedSpell(Unit* target)
         {
-            if (!target)
-                return;
+            if (!CanAttackTarget(target))
+                return SPELL_FAILED_BAD_TARGETS;
 
-            PrepareTargetCreatureForNpcAttack(target);
             FaceTarget(target);
 
             me->AttackStop();
             me->GetMotionMaster()->Clear();
             IsMovingPath = false;
 
-            me->CastSpell(target, SPELL_WG_ELITE_DEMOLISHER_RANGED, true);
+            return me->CastSpell(target, SPELL_WG_ELITE_DEMOLISHER_RANGED, true);
         }
 
         // ------------------------------------------------------------
         // 유닛 근거리 공격
         // ------------------------------------------------------------
-        void CastMeleeSpell(Unit* target)
+        SpellCastResult CastMeleeSpell(Unit* target)
         {
-            if (!target)
-                return;
+            if (!CanAttackTarget(target))
+                return SPELL_FAILED_BAD_TARGETS;
 
-            PrepareTargetCreatureForNpcAttack(target);
             FaceTarget(target);
 
             me->AttackStop();
             me->GetMotionMaster()->Clear();
             IsMovingPath = false;
 
-            me->CastSpell(target, SPELL_WG_ELITE_DEMOLISHER_MELEE, true);
+            return me->CastSpell(target, SPELL_WG_ELITE_DEMOLISHER_MELEE, true);
         }
 
         // ------------------------------------------------------------
@@ -5586,8 +5420,7 @@ public:
 
         // ------------------------------------------------------------
         // 유닛 공격 업데이트
-        // 대상: 차량 / NPC / 유저
-        // 포탑은 CanAttackTarget()에서 제외된다.
+        // 대상: 적 진영 플레이어만
         // ------------------------------------------------------------
         bool UpdateUnitTarget(uint32 diff)
         {
@@ -5600,7 +5433,6 @@ public:
                 return false;
             }
 
-            PrepareTargetCreatureForNpcAttack(target);
             FaceTarget(target);
 
             float distance = me->GetDistance(target);
@@ -5615,16 +5447,10 @@ public:
                 {
                     RangedSpellTimer = WG_ELITE_DEMOLISHER_RANGED_SPELL_TIMER;
 
-                    if (CanTryCastRangedSpell(target))
-                    {
+                    if (CanTryCastRangedSpell(target) && CastRangedSpell(target) == SPELL_CAST_OK)
                         ResetUnitCastFailCount();
-                        CastRangedSpell(target);
-                    }
-                    else
-                    {
-                        if (RegisterUnitCastFail(target))
-                            ResumePath();
-                    }
+                    else if (RegisterUnitCastFail(target))
+                        ResumePath();
                 }
                 else
                 {
@@ -5643,7 +5469,10 @@ public:
                 if (MeleeSpellTimer <= diff)
                 {
                     MeleeSpellTimer = WG_ELITE_DEMOLISHER_MELEE_SPELL_TIMER;
-                    CastMeleeSpell(target);
+                    if (CastMeleeSpell(target) == SPELL_CAST_OK)
+                        ResetUnitCastFailCount();
+                    else if (RegisterUnitCastFail(target))
+                        ResumePath();
                 }
                 else
                 {
@@ -5656,8 +5485,11 @@ public:
             me->AttackStop();
             IsMovingPath = false;
 
-            me->GetMotionMaster()->Clear();
-            me->GetMotionMaster()->MoveChase(target);
+            if (me->GetMotionMaster()->GetCurrentMovementGeneratorType() != CHASE_MOTION_TYPE)
+            {
+                me->GetMotionMaster()->Clear();
+                me->GetMotionMaster()->MoveChase(target);
+            }
 
             return true;
         }
@@ -5668,7 +5500,7 @@ public:
         // 1. 성벽 공격 중이면 성벽만 처리
         // 2. 유닛 공격 중이면 유닛 처리
         // 3. 성벽 스테이지가 켜져 있으면 성벽부터 찾기
-        // 4. 평소에는 차량 / NPC / 유저만 탐색
+        // 4. 평소에는 적 진영 플레이어만 탐색
         // 5. 대상 없으면 웨이포인트 이동
         // ------------------------------------------------------------
         void UpdateAI(uint32 diff) override
@@ -5726,6 +5558,7 @@ public:
             }
 
             ResumePath();
+            CheckPathProgress(diff);
         }
     };
 
