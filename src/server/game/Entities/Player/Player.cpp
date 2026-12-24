@@ -22660,7 +22660,7 @@ void Player::LeaveBattleground(bool teleportToEntryPoint /*= true*/, bool withou
     bg->RemovePlayerAtLeave(GetGUID(), teleportToEntryPoint, true);
 
     // call after remove to be sure that player resurrected for correct cast
-    if (bg->isBattleground() && sWorld->getBoolConfig(CONFIG_BATTLEGROUND_CAST_DESERTER))
+    if (bg->isBattleground() && !bg->IsPersistentIsle() && sWorld->getBoolConfig(CONFIG_BATTLEGROUND_CAST_DESERTER))
     {
         if (!withoutDeserterDebuff && !GetSession()->HasPermission(rbac::RBAC_PERM_NO_BATTLEGROUND_DESERTER_DEBUFF))
         {
@@ -22679,7 +22679,7 @@ void Player::LeaveBattleground(bool teleportToEntryPoint /*= true*/, bool withou
     }
 
     // track if player leaves the BG while inside it
-    if (bg->isBattleground() && sWorld->getBoolConfig(CONFIG_BATTLEGROUND_TRACK_DESERTERS) &&
+    if (bg->isBattleground() && !bg->IsPersistentIsle() && sWorld->getBoolConfig(CONFIG_BATTLEGROUND_TRACK_DESERTERS) &&
             (bg->GetStatus() == STATUS_IN_PROGRESS || bg->GetStatus() == STATUS_WAIT_JOIN))
     {
         CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_INS_DESERTER_TRACK);
