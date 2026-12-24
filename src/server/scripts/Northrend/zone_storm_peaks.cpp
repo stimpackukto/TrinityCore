@@ -149,6 +149,21 @@ struct npc_freed_protodrake : public VehicleAI
         events.ScheduleEvent(EVENT_CHECK_AREA, 5s);
     }
 
+    // The shared vehicle boarding code enables both flight and disabled gravity.
+    // Use regular, controllable flight for the player's rescue run.
+    void PassengerBoarded(Unit* who, int8 seatId, bool apply) override
+    {
+        if (!apply || seatId != 0 || who->GetTypeId() != TYPEID_PLAYER)
+            return;
+
+        me->SetDisableGravity(false, false);
+
+        // Resend the flight capability to the controlling client if it was
+        // already set before the player acquired control of the vehicle.
+        if (!me->SetCanFly(true))
+            me->SetCanFly(true, true);
+    }
+
     void MovementInform(uint32 type, uint32 id) override
     {
         if (type != WAYPOINT_MOTION_TYPE)
@@ -173,6 +188,8 @@ struct npc_freed_protodrake : public VehicleAI
                         if (Unit* passenger = vehicle->GetPassenger(0))
                         {
                             Talk(TEXT_EMOTE, passenger);
+                            // Restore the original movement mode for scripted flight home.
+                            me->SetDisableGravity(true);
                             me->GetMotionMaster()->MovePath(NPC_DRAKE << 3, false);
                         }
                 }
