@@ -317,6 +317,8 @@ class TC_GAME_API Battleground
         // Independent custom Warsong instances may start with one faction.
         void SetCustomWarsong(bool enabled) { m_CustomWarsong = enabled; }
         bool IsCustomWarsong() const        { return m_CustomWarsong; }
+        // Only the explicitly queued Isle is persistent; random battlegrounds remain normal matches.
+        bool IsPersistentIsle() const        { return GetTypeID() == BATTLEGROUND_IC; }
         void SetArenaorBGType(bool _isArena) { m_IsArena = _isArena; }
         void SetWinner(PvPTeamId winnerTeamId) { _winnerTeamId = winnerTeamId; }
         void SetScriptId(uint32 scriptId)   { ScriptId = scriptId; }
