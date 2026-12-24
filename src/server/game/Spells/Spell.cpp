@@ -93,23 +93,16 @@ namespace
     }
 
     // Entry 900010 is the server-controlled Wintergrasp elite demolisher.
-    // Apply its restricted unit targeting to direct hits and splash/triggered
-    // spells, without changing any player-controlled vehicle or GO targets.
+    // Direct, splash, and triggered spells share the battlefield's team/vehicle
+    // validation; player-controlled vehicles and game object targets are unchanged.
     bool IsExcludedWintergraspSiegeSpellTarget(WorldObject const* caster, Unit const* target)
     {
         Creature const* siege = caster ? caster->ToCreature() : nullptr;
         if (!siege || siege->GetEntry() != 900010 || target == caster)
             return false;
 
-        Player const* player = target ? target->ToPlayer() : nullptr;
         Battlefield* wg = sBattlefieldMgr->GetBattlefieldByBattleId(BATTLEFIELD_BATTLEID_WG);
-        return !player || !wg || !wg->IsWarTime() ||
-            !player->IsInWorld() || !player->IsAlive() || player->IsGameMaster() ||
-            player->GetZoneId() != wg->GetZoneId() || player->GetTeamId() != wg->GetDefenderTeam() ||
-            player->HasAuraType(SPELL_AURA_MOD_STEALTH) ||
-            player->HasAuraType(SPELL_AURA_MOD_INVISIBILITY) ||
-            player->HasAuraType(SPELL_AURA_FEIGN_DEATH) ||
-            !siege->IsValidAttackTarget(player);
+        return !wg || !wg->IsCustomSiegeTarget(siege, target);
     }
 
     bool GetLegacyRuneDemonicCirclePower(Unit const* caster, uint32 spellId, Powers& powerType, int32& powerCost)

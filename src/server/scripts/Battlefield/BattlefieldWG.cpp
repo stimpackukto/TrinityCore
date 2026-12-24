@@ -2539,6 +2539,43 @@ uint8 BattlefieldWG::GetSpiritGraveyardId(uint32 areaId) const
     return 0;
 }
 
+// Shared by elite siege AI and spell target filtering. Vehicle ownership is
+// recorded when the vehicle is created, not inferred from generic hostility.
+bool BattlefieldWG::IsCustomSiegeTarget(Unit const* siege, Unit const* target) const
+{
+    if (!siege || siege->GetEntry() != NPC_WG_CUSTOM_SIEGE_ELITE_DEMOLISHER ||
+        !IsWarTime() || siege->GetFaction() != WintergraspFaction[GetAttackerTeam()] ||
+        !target || target == siege || !target->IsInWorld() || !target->IsAlive() ||
+        target->GetZoneId() != GetZoneId() ||
+        target->HasAuraType(SPELL_AURA_MOD_STEALTH) ||
+        target->HasAuraType(SPELL_AURA_MOD_INVISIBILITY) ||
+        target->HasAuraType(SPELL_AURA_FEIGN_DEATH))
+        return false;
+
+    if (Player const* player = target->ToPlayer())
+        return !player->IsGameMaster() && player->GetTeamId() == GetDefenderTeam() &&
+            siege->IsValidAttackTarget(player);
+
+    Creature const* vehicle = target->ToCreature();
+    if (!vehicle)
+        return false;
+
+    switch (vehicle->GetEntry())
+    {
+        case NPC_WINTERGRASP_SIEGE_ENGINE_ALLIANCE:
+        case NPC_WINTERGRASP_SIEGE_ENGINE_HORDE:
+        case NPC_WINTERGRASP_CATAPULT:
+        case NPC_WINTERGRASP_DEMOLISHER:
+            // Reject friendly/unknown vehicles even if their reaction is hostile.
+            return m_vehicles[GetDefenderTeam()].count(vehicle->GetGUID()) != 0 &&
+                m_vehicles[GetAttackerTeam()].count(vehicle->GetGUID()) == 0 &&
+                vehicle->GetFaction() != siege->GetFaction() &&
+                siege->IsValidAttackTarget(vehicle);
+        default:
+            return false;
+    }
+}
+
 void BattlefieldWG::OnCreatureCreate(Creature* creature)
 {
     // Accessing to db spawned creatures
@@ -4526,7 +4563,7 @@ public:
             return true;
         }
 
-        // Only players who can be attacked by the invading faction are valid unit targets.
+        // Hidden or feigning-death units are not valid siege targets.
         bool IsHiddenOrFeignDeathUnit(Unit const* target) const
         {
             return !target || target->HasAuraType(SPELL_AURA_MOD_STEALTH) ||
@@ -4534,17 +4571,10 @@ public:
                 target->HasAuraType(SPELL_AURA_FEIGN_DEATH);
         }
 
-        bool IsEnemyWintergraspPlayer(Unit* target) const
+        bool IsEnemyWintergraspTarget(Unit* target) const
         {
-            Player* player = target ? target->ToPlayer() : nullptr;
             Battlefield* wg = sBattlefieldMgr->GetBattlefieldByBattleId(BATTLEFIELD_BATTLEID_WG);
-            if (!player || !wg || !wg->IsWarTime() || !player->IsInWorld() ||
-                !player->IsAlive() || player->IsGameMaster() || player->GetZoneId() != wg->GetZoneId())
-                return false;
-
-            return me->GetFaction() == WintergraspFaction[wg->GetAttackerTeam()] &&
-                player->GetTeamId() == wg->GetDefenderTeam() &&
-                !IsHiddenOrFeignDeathUnit(player) && me->IsValidAttackTarget(player);
+            return wg && wg->IsCustomSiegeTarget(me, target);
         }
 
         // ------------------------------------------------------------
@@ -4703,7 +4733,7 @@ public:
         // Unit targeting is separate from the fixed destructible-building stages.
         bool CanAttackTarget(Unit* target)
         {
-            return IsEnemyWintergraspPlayer(target) && !IsUnitTargetIgnored(target) &&
+            return IsEnemyWintergraspTarget(target) && !IsUnitTargetIgnored(target) &&
                 me->IsWithinDistInMap(target, float(WG_ELITE_DEMOLISHER_TARGET_RANGE)) &&
                 CanSeeUnitForSpell(target);
         }
@@ -4895,6 +4925,12 @@ public:
 
             return *std::min_element(targets.begin(), targets.end(), [this](Unit* left, Unit* right)
             {
+                // The shared filter has already excluded all non-siege creatures.
+                bool leftVehicle = left->ToCreature() != nullptr;
+                bool rightVehicle = right->ToCreature() != nullptr;
+                if (leftVehicle != rightVehicle)
+                    return leftVehicle;
+
                 return me->GetDistance(left) < me->GetDistance(right);
             });
         }
@@ -5154,7 +5190,7 @@ public:
         // ------------------------------------------------------------
         // 웨이포인트 도착 처리
         // 여기서 성벽 공격 포인트인지 확인한다.
-        // 성벽 공격 포인트면 적 플레이어보다 성벽을 먼저 처리한다.
+        // 성벽 공격 포인트면 적 차량/플레이어보다 성벽을 먼저 처리한다.
         // ------------------------------------------------------------
         void MovementInform(uint32 type, uint32 id) override
         {
@@ -5420,7 +5456,7 @@ public:
 
         // ------------------------------------------------------------
         // 유닛 공격 업데이트
-        // 대상: 적 진영 플레이어만
+        // 대상: 적 진영 공성 차량 및 플레이어
         // ------------------------------------------------------------
         bool UpdateUnitTarget(uint32 diff)
         {
@@ -5500,7 +5536,7 @@ public:
         // 1. 성벽 공격 중이면 성벽만 처리
         // 2. 유닛 공격 중이면 유닛 처리
         // 3. 성벽 스테이지가 켜져 있으면 성벽부터 찾기
-        // 4. 평소에는 적 진영 플레이어만 탐색
+        // 4. 평소에는 적 진영 공성 차량 우선, 다음 플레이어 탐색
         // 5. 대상 없으면 웨이포인트 이동
         // ------------------------------------------------------------
         void UpdateAI(uint32 diff) override
@@ -5532,6 +5568,24 @@ public:
 
             if (CurrentTargetType == WG_ELITE_TARGET_UNIT)
             {
+                // A newly arrived enemy vehicle takes priority over a player,
+                // but do not interrupt a fixed wall stage or switch between vehicles.
+                if (Unit* current = GetCurrentTarget())
+                {
+                    if (current->ToPlayer())
+                    {
+                        if (SearchTimer <= diff)
+                        {
+                            SearchTimer = WG_ELITE_DEMOLISHER_SEARCH_TIMER;
+                            if (Unit* candidate = SelectEliteTarget())
+                                if (candidate->ToCreature())
+                                    SetUnitTarget(candidate);
+                        }
+                        else
+                            SearchTimer -= diff;
+                    }
+                }
+
                 UpdateUnitTarget(diff);
                 return;
             }

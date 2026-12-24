@@ -325,6 +325,7 @@ class BattlefieldWG : public Battlefield
          * - Update vehicle count
          */
         void OnCreatureCreate(Creature* creature) override;
+        bool IsCustomSiegeTarget(Unit const* siege, Unit const* target) const override;
 
         /**
          * \brief Called when a creature is removed
