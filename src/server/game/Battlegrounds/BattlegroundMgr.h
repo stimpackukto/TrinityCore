@@ -158,6 +158,7 @@ class TC_GAME_API BattlegroundMgr
 
     private:
         bool CreateBattleground(BattlegroundTemplate const* bgTemplate);
+        void EnsurePersistentIsles();
         uint32 CreateClientVisibleInstanceId(BattlegroundTypeId bgTypeId, BattlegroundBracketId bracket_id);
         static bool IsArenaType(BattlegroundTypeId bgTypeId);
         BattlegroundTypeId GetRandomBG(BattlegroundTypeId id);
@@ -180,6 +181,7 @@ class TC_GAME_API BattlegroundMgr
         time_t m_NextAutoDistributionTime;
         uint32 m_AutoDistributionTimeChecker;
         uint32 m_UpdateTimer;
+        uint32 m_PersistentIsleCheckTimer = 0;
         bool   m_ArenaTesting;
         bool   m_Testing;
         BattleMastersMap mBattleMastersMap;
