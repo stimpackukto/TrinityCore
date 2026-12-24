@@ -503,6 +503,20 @@ large groups are disadvantageous, because they will be kicked first if invitatio
 */
 void BattlegroundQueue::FillPlayersToBG(Battleground* bg)
 {
+    if (bg->IsPersistentIsle())
+    {
+        // Invite either faction independently, including groups in the existing premade queues.
+        for (uint32 i = 0; i < PVP_TEAMS_COUNT; ++i)
+        {
+            uint32 const slots = bg->GetFreeSlotsForTeam(i == TEAM_ALLIANCE ? ALLIANCE : HORDE);
+            for (uint32 queueIndex : { BG_QUEUE_PREMADE_ALLIANCE + i, BG_QUEUE_NORMAL_ALLIANCE + i })
+                for (GroupQueueInfo* group : m_QueuedGroups[queueIndex])
+                    if (!group->IsInvitedToBGInstanceGUID)
+                        m_SelectionPools[i].AddGroup(group, slots);
+        }
+        return;
+    }
+
     if (bg->IsCustomWarsong())
     {
         for (uint32 i = 0; i < PVP_TEAMS_COUNT; ++i)
@@ -849,6 +863,10 @@ void BattlegroundQueue::BattlegroundQueueUpdate(uint32 /*diff*/, bool isRated, u
         }
     }
 
+    // The manager owns persistent Isle creation. Never spawn a second match from this queue.
+    if (bgTypeId == BATTLEGROUND_IC)
+        return;
+
     // finished iterating through the bgs with free slots, maybe we need to create a new bg
 
     Battleground* bg_template = sBattlegroundMgr->GetBattlegroundTemplate(bgTypeId);
@@ -1139,7 +1157,7 @@ bool BGQueueRemoveEvent::Execute(uint64 /*e_time*/, uint32 /*p_time*/)
         if (bgQueue.IsPlayerInvited(m_PlayerGuid, m_BgInstanceGUID, m_RemoveTime))
         {
             // track if player leaves the BG by not clicking enter button
-            if (bg && bg->isBattleground() && sWorld->getBoolConfig(CONFIG_BATTLEGROUND_TRACK_DESERTERS) &&
+            if (bg && bg->isBattleground() && !bg->IsPersistentIsle() && sWorld->getBoolConfig(CONFIG_BATTLEGROUND_TRACK_DESERTERS) &&
                 (bg->GetStatus() == STATUS_IN_PROGRESS || bg->GetStatus() == STATUS_WAIT_JOIN))
             {
                 CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_INS_DESERTER_TRACK);
