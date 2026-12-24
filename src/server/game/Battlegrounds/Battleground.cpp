@@ -177,7 +177,7 @@ void Battleground::Update(uint32 diff)
     if (!PreUpdateImpl(diff))
         return;
 
-    if (!GetPlayersSize())
+    if (!GetPlayersSize() && (!IsPersistentIsle() || GetStatus() != STATUS_IN_PROGRESS))
     {
         //BG is empty
         // if there are no players invited, delete BG
@@ -217,7 +217,7 @@ void Battleground::Update(uint32 diff)
             else
             {
                 _ProcessResurrect(diff);
-                if (!IsCustomWarsong() && sBattlegroundMgr->GetPrematureFinishTime() && (GetPlayersCountByTeam(ALLIANCE) < GetMinPlayersPerTeam() || GetPlayersCountByTeam(HORDE) < GetMinPlayersPerTeam()))
+                if (!IsCustomWarsong() && !IsPersistentIsle() && sBattlegroundMgr->GetPrematureFinishTime() && (GetPlayersCountByTeam(ALLIANCE) < GetMinPlayersPerTeam() || GetPlayersCountByTeam(HORDE) < GetMinPlayersPerTeam()))
                     _ProcessProgress(diff);
                 else if (m_PrematureCountDown)
                     m_PrematureCountDown = false;
@@ -277,7 +277,7 @@ inline void Battleground::_ProcessOfflineQueue()
         {
             if (itr->second.OfflineRemoveTime <= GameTime::GetGameTime())
             {
-                if (isBattleground() && sWorld->getBoolConfig(CONFIG_BATTLEGROUND_TRACK_DESERTERS) &&
+                if (isBattleground() && !IsPersistentIsle() && sWorld->getBoolConfig(CONFIG_BATTLEGROUND_TRACK_DESERTERS) &&
                     (GetStatus() == STATUS_IN_PROGRESS || GetStatus() == STATUS_WAIT_JOIN))
                 {
                     CharacterDatabasePreparedStatement* stmt = CharacterDatabase.GetPreparedStatement(CHAR_INS_DESERTER_TRACK);
@@ -521,7 +521,11 @@ inline void Battleground::_ProcessLeave(uint32 diff)
     // ***           BATTLEGROUND ENDING SYSTEM              ***
     // *********************************************************
     // remove all players from battleground after 2 minutes
-    SetRemainingTime(GetRemainingTime() - diff);
+    // A persistent Isle can retire a finished round even when the update tick overshoots the timer.
+    if (IsPersistentIsle() && GetRemainingTime() <= diff)
+        SetRemainingTime(0);
+    else
+        SetRemainingTime(GetRemainingTime() - diff);
     if (GetRemainingTime() <= 0)
     {
         SetRemainingTime(0);
@@ -848,7 +852,10 @@ void Battleground::RemovePlayerAtLeave(ObjectGuid guid, bool Transport, bool Sen
     {
         UpdatePlayersCountByTeam(team, true);               // -1 player
         m_Players.erase(itr);
-        // Keep equipment history until match ends.
+        // A persistent Isle may stay alive indefinitely: release departed players' equipment records.
+        if (IsPersistentIsle())
+            m_pvpGearScores.erase(guid);
+        // Keep equipment history until match ends in regular battlegrounds.
         // check if the player was a participant of the match, or only entered through gm command (goname)
         participant = true;
     }
@@ -1184,7 +1191,7 @@ void Battleground::RemoveFromBGFreeSlotQueue()
 uint32 Battleground::GetFreeSlotsForTeam(uint32 Team) const
 {
     // Custom Warsong may refill either team regardless of the opposing count.
-    if (IsCustomWarsong())
+    if (IsCustomWarsong() || IsPersistentIsle())
         return GetInvitedCount(Team) < GetMaxPlayersPerTeam() ? GetMaxPlayersPerTeam() - GetInvitedCount(Team) : 0;
 
     // if BG is starting and CONFIG_BATTLEGROUND_INVITATION_TYPE == BG_QUEUE_INVITATION_TYPE_NO_BALANCE, invite anyone
