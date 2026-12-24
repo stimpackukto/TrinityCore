@@ -26,6 +26,7 @@
 class TC_GAME_API MapInstanced : public Map
 {
     friend class MapManager;
+    friend class BattlegroundMgr;
     public:
         typedef std::unordered_map<uint32, Trinity::unique_trackable_ptr<Map>> InstancedMaps;
 
