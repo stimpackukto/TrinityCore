@@ -16,6 +16,7 @@
  */
 
 #include "BattlegroundIC.h"
+#include <limits>
 #include "BattlegroundPackets.h"
 #include "GameObject.h"
 #include "Log.h"
@@ -209,7 +210,9 @@ void BattlegroundIC::PostUpdateImpl(uint32 diff)
             if (nodePoint[i].nodeState == NODE_STATE_CONTROLLED_A ||
                 nodePoint[i].nodeState == NODE_STATE_CONTROLLED_H)
             {
-                factionReinforcements[nodePoint[i].faction] += 1;
+                // Avoid overflowing the reinforcement counter during long-running rounds.
+                if (!IsPersistentIsle() || factionReinforcements[nodePoint[i].faction] < std::numeric_limits<uint16>::max())
+                    factionReinforcements[nodePoint[i].faction] += 1;
                 RewardHonorToTeam(RESOURCE_HONOR_AMOUNT, nodePoint[i].faction == TEAM_ALLIANCE ? ALLIANCE : HORDE);
                 UpdateWorldState((nodePoint[i].faction == TEAM_ALLIANCE ? BG_IC_ALLIANCE_RENFORT : BG_IC_HORDE_RENFORT), factionReinforcements[nodePoint[i].faction]);
             }
@@ -415,7 +418,7 @@ void BattlegroundIC::HandleKillPlayer(Player* player, Player* killer)
 
     // we must end the battleground
     if (factionReinforcements[player->GetTeamId()] < 1)
-        EndBattleground(killer->GetTeam());
+        EndBattleground(killer ? killer->GetTeam() : GetOtherTeam(player->GetTeam()));
 }
 
 void BattlegroundIC::EventPlayerClickedOnFlag(Player* player, GameObject* target_obj)
