@@ -40,6 +40,7 @@
 #include "Language.h"
 #include "Map.h"
 #include "MapManager.h"
+#include "MapInstanced.h"
 #include "MiscPackets.h"
 #include "SharedDefines.h"
 #include "ObjectMgr.h"
@@ -113,6 +114,15 @@ void BattlegroundMgr::Update(uint32 diff)
                 }
             }
         }
+
+        // Create/open persistent Isle instances on the world thread, including when nobody is queued.
+        if (m_PersistentIsleCheckTimer <= m_UpdateTimer)
+        {
+            EnsurePersistentIsles();
+            m_PersistentIsleCheckTimer = 5000;
+        }
+        else
+            m_PersistentIsleCheckTimer -= m_UpdateTimer;
 
         m_UpdateTimer = 0;
     }
@@ -323,6 +333,64 @@ uint32 BattlegroundMgr::CreateClientVisibleInstanceId(BattlegroundTypeId bgTypeI
 
     clientIds.insert(++lastId);
     return lastId;
+}
+
+// Keep one explicitly queued Isle of Conquest open for each existing PvP level bracket.
+void BattlegroundMgr::EnsurePersistentIsles()
+{
+    if (DisableMgr::IsDisabledFor(DISABLE_TYPE_BATTLEGROUND, BATTLEGROUND_IC, nullptr))
+        return;
+
+    Battleground* bgTemplate = GetBattlegroundTemplate(BATTLEGROUND_IC);
+    if (!bgTemplate)
+        return;
+
+    std::set<BattlegroundBracketId> checkedBrackets;
+    for (uint32 level = bgTemplate->GetMinLevel(); level <= bgTemplate->GetMaxLevel(); ++level)
+    {
+        PvPDifficultyEntry const* bracket = GetBattlegroundBracketByLevel(bgTemplate->GetMapId(), level);
+        if (!bracket || !checkedBrackets.insert(bracket->GetBracketId()).second)
+            continue;
+
+        BattlegroundContainer const& instances = bgDataStore.at(BATTLEGROUND_IC).m_Battlegrounds;
+        bool const open = std::any_of(instances.begin(), instances.end(), [bracket](auto const& entry)
+        {
+            Battleground const* bg = entry.second.get();
+            return bg->GetInstanceID() && bg->GetBracketId() == bracket->GetBracketId()
+                && bg->GetStatus() == STATUS_IN_PROGRESS && !bg->ToBeDeleted();
+        });
+        if (open)
+            continue;
+
+        Map* baseMap = sMapMgr->CreateBaseMap(bgTemplate->GetMapId());
+        if (!baseMap || !baseMap->IsBattlegroundOrArena())
+            continue;
+
+        Battleground* bg = CreateNewBattleground(BATTLEGROUND_IC, bracket, 0, false);
+        if (!bg)
+            continue;
+
+        bg->SetMinPlayersPerTeam(1);
+        bg->SetMinPlayers(1);
+        bg->StartBattleground();
+        static_cast<MapInstanced*>(baseMap)->CreateBattleground(bg->GetInstanceID(), bg);
+
+        if (!bg->FindBgMap() || !bg->SetupBattleground())
+        {
+            TC_LOG_ERROR("bg.battleground", "Persistent Isle of Conquest: setup failed for instance {}.", bg->GetInstanceID());
+            bg->RemoveFromBGFreeSlotQueue();
+            bg->SetDeleteThis();
+            continue;
+        }
+
+        bg->StartingEventCloseDoors();
+        bg->StartingEventOpenDoors();
+        bg->SetStartDelayTime(0);
+        bg->SetStatus(STATUS_IN_PROGRESS);
+
+        // Recheck applicants after creating a fresh round, even if no new player joins the queue.
+        ScheduleQueueUpdate(0, BGQueueTypeId(BATTLEGROUND_IC, bracket->GetBracketId(), 0));
+    }
 }
 
 // create a new battleground that will really be used to play
