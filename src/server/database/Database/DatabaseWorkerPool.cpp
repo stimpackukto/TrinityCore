@@ -517,6 +517,24 @@ void DatabaseWorkerPool<T>::DirectExecute(char const* sql)
 }
 
 template <class T>
+bool DatabaseWorkerPool<T>::DirectExecuteAndCheckAffectedRows(char const* sql, uint64 expectedRows)
+{
+    if (Trinity::IsFormatEmptyOrNull(sql))
+        return false;
+
+    T* connection = GetFreeConnection();
+    // ROW_COUNT() must be read on the same locked connection as the UPDATE.
+    std::unique_ptr<ResultSet> result(connection->Execute(sql) ? connection->Query("SELECT ROW_COUNT()") : nullptr);
+    connection->Unlock();
+
+    if (!result || !result->NextRow())
+        return false;
+
+    int64 affectedRows = result->Fetch()[0].GetInt64();
+    return affectedRows >= 0 && static_cast<uint64>(affectedRows) == expectedRows;
+}
+
+template <class T>
 void DatabaseWorkerPool<T>::DirectExecute(PreparedStatement<T>* stmt)
 {
     T* connection = GetFreeConnection();
