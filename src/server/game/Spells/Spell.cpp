@@ -92,6 +92,26 @@ namespace
         return instance && instance->IsTrackingCombatParticipants(boss);
     }
 
+    // Entry 900010 is the server-controlled Wintergrasp elite demolisher.
+    // Apply its restricted unit targeting to direct hits and splash/triggered
+    // spells, without changing any player-controlled vehicle or GO targets.
+    bool IsExcludedWintergraspSiegeSpellTarget(WorldObject const* caster, Unit const* target)
+    {
+        Creature const* siege = caster ? caster->ToCreature() : nullptr;
+        if (!siege || siege->GetEntry() != 900010 || target == caster)
+            return false;
+
+        Player const* player = target ? target->ToPlayer() : nullptr;
+        Battlefield* wg = sBattlefieldMgr->GetBattlefieldByBattleId(BATTLEFIELD_BATTLEID_WG);
+        return !player || !wg || !wg->IsWarTime() ||
+            !player->IsInWorld() || !player->IsAlive() || player->IsGameMaster() ||
+            player->GetZoneId() != wg->GetZoneId() || player->GetTeamId() != wg->GetDefenderTeam() ||
+            player->HasAuraType(SPELL_AURA_MOD_STEALTH) ||
+            player->HasAuraType(SPELL_AURA_MOD_INVISIBILITY) ||
+            player->HasAuraType(SPELL_AURA_FEIGN_DEATH) ||
+            !siege->IsValidAttackTarget(player);
+    }
+
     bool GetLegacyRuneDemonicCirclePower(Unit const* caster, uint32 spellId, Powers& powerType, int32& powerCost)
     {
         if (!caster || (spellId != 48018 && spellId != 48020))
@@ -2214,6 +2234,10 @@ void Spell::AddUnitTarget(Unit* target, uint32 effectMask, bool checkIfValid /*=
     if (implicit && IsExcludedBossSpellTarget(m_caster, target, m_spellInfo))
         return;
 
+    if (IsExcludedWintergraspSiegeSpellTarget(m_caster, target) ||
+        IsExcludedWintergraspSiegeSpellTarget(m_originalCaster, target))
+        return;
+
     for (SpellEffectInfo const& spellEffectInfo : m_spellInfo->GetEffects())
         if (!spellEffectInfo.IsEffect() || !CheckEffectTarget(target, spellEffectInfo, losPosition))
             effectMask &= ~(1 << spellEffectInfo.EffectIndex);
@@ -2862,6 +2886,10 @@ SpellMissInfo Spell::PreprocessSpellHit(Unit* unit, bool scaleAura, TargetInfo& 
     // Recheck at impact: the player may have entered Feign Death or another
     // deliberate encounter-exit state after the AoE target was selected.
     if (IsExcludedBossSpellTarget(m_caster, unit, m_spellInfo))
+        return SPELL_MISS_EVADE;
+
+    if (IsExcludedWintergraspSiegeSpellTarget(m_caster, unit) ||
+        IsExcludedWintergraspSiegeSpellTarget(m_originalCaster, unit))
         return SPELL_MISS_EVADE;
 
     // Target may have begun evading between launch and hit phases - re-check now
