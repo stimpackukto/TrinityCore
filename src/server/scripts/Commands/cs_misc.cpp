@@ -1485,8 +1485,53 @@ public:
         return true;
     }
 
+    // Portable bank and mailbox commands must use the same item and RP
+    // requirements as their item scripts. Staff retain normal GM access.
+    static bool CheckPortableServiceAccess(ChatHandler* handler, uint32 requiredItem)
+    {
+        WorldSession* session = handler->GetSession();
+        Player* player = session->GetPlayer();
+
+        if (session->GetSecurity() != SEC_PLAYER)
+            return true;
+
+        if (!player->HasItemCount(requiredItem, 1))
+        {
+            handler->SendSysMessage(requiredItem == 34252
+                ? "휴대용 은행 아이템이 필요합니다."
+                : "휴대용 우체통 아이템이 필요합니다.");
+            handler->SetSentErrorMessage(true);
+            return false;
+        }
+
+        if (player->IsInCombat())
+        {
+            handler->SendSysMessage("전투 중에는 사용할 수 없습니다.");
+            handler->SetSentErrorMessage(true);
+            return false;
+        }
+
+        uint32 accountId = session->GetAccountId();
+        std::string sql = Trinity::StringFormat(
+            "UPDATE appdata.account_data SET reg_point = reg_point - 1 "
+            "WHERE id = {} AND reg_point >= 1", accountId);
+
+        if (!CharacterDatabase.DirectExecuteAndCheckAffectedRows(sql.c_str(), 1))
+        {
+            handler->SendSysMessage("RP가 부족하거나 차감에 실패했습니다. (필요: 1 RP)");
+            handler->SetSentErrorMessage(true);
+            return false;
+        }
+
+        handler->SendSysMessage("RP 1 소모됨.");
+        return true;
+    }
+
     static bool HandleBankCommand(ChatHandler* handler)
     {
+        if (!CheckPortableServiceAccess(handler, 34252))
+            return false;
+
         handler->GetSession()->SendShowBank(handler->GetSession()->GetPlayer()->GetGUID());
         return true;
     }
@@ -2653,6 +2698,9 @@ public:
 
     static bool HandleMailBoxCommand(ChatHandler* handler)
     {
+        if (!CheckPortableServiceAccess(handler, 35351))
+            return false;
+
         Player* player = handler->GetSession()->GetPlayer();
 
         handler->GetSession()->SendShowMailBox(player->GetGUID());
