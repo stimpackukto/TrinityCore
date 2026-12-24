@@ -711,7 +711,7 @@ void BossAI::_Reset()
     if (!me->IsAlive())
         return;
 
-	_bossEngageUnixTime = 0;
+    _bossEngageUnixTime = 0;
 
     me->SetCombatPulseDelay(0);
     me->ResetLootMode();
@@ -730,7 +730,7 @@ void BossAI::_JustDied()
     if (instance)
         instance->SetBossState(_bossId, DONE);
 
-	LogBossKillToDB(me, _bossEngageUnixTime);
+    LogBossKillToDB(me, _bossEngageUnixTime);
 
     _bossEngageUnixTime = 0;
 }

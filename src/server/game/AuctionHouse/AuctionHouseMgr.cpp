@@ -145,7 +145,7 @@ AuctionHouseObject* AuctionHouseMgr::GetAuctionsMapByHouseId(uint8 auctionHouseI
         return deposit;
 }*/
 
-uint32 AuctionHouseMgr::GetAuctionDeposit(AuctionHouseEntry const* entry, uint32 time, Item* pItem, uint32 count)
+uint32 AuctionHouseMgr::GetAuctionDeposit(AuctionHouseEntry const* /*entry*/, uint32 time, Item* pItem, uint32 count)
 {
     uint32 timeFactor = (((time / 60) / 60) / 12);
     if (timeFactor == 0)
@@ -169,7 +169,7 @@ void AuctionHouseMgr::SendAuctionWonMail(AuctionEntry* auction, CharacterDatabas
     if (!pItem)
         return;
 
-	pItem->SetBinding(false);
+    pItem->SetBinding(false);
 
     uint32 bidderAccId = 0;
     ObjectGuid bidderGuid = ObjectGuid::Create<HighGuid::Player>(auction->bidder);

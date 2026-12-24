@@ -681,7 +681,6 @@ public:
             if (hasFreeSlot)
             {
                 uint8 freeIndex = GetCustomSlotIndex(freeSlot);
-                uint32 successChance = GetUpgradeSuccessChance(freeIndex);
 
                 AddGossipItemFor(
                     player,
@@ -705,7 +704,6 @@ public:
                 if (enchantId == 0)
                     continue;
 
-                uint32 successChance = GetUpgradeSuccessChance(i);
 
                 AddGossipItemFor(
                     player,
@@ -815,7 +813,6 @@ public:
             }
 
             uint8 slotIndex = GetCustomSlotIndex(targetSlot);
-            uint32 successChance = GetUpgradeSuccessChance(slotIndex);
 
             if (!HasUpgradeCost(player, slotIndex))
             {

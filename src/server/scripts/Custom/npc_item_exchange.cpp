@@ -499,7 +499,7 @@ namespace
 	static constexpr uint32 ARMOR_PLATE   = 4;
 	static constexpr uint32 ARMOR_SHIELD  = 6; // Shield
 
-	static bool IsArmorSubClassAllowedByClass(Player* player, ItemTemplate const* proto)
+	[[maybe_unused]] static bool IsArmorSubClassAllowedByClass(Player* player, ItemTemplate const* proto)
 	{
 		if (!player || !proto)
 			return false;

@@ -255,7 +255,7 @@ namespace
         E(ss.str());
     }
 
-    static uint64 GetWeeklyServerPoints(uint32 weekId)
+    [[maybe_unused]] static uint64 GetWeeklyServerPoints(uint32 weekId)
     {
         std::ostringstream ss;
         ss << "SELECT points_sum FROM appdata.delivery_week_server WHERE week_id=" << weekId << " LIMIT 1";
@@ -854,7 +854,6 @@ namespace
 	{
 		uint32 accountId = AccountId(player);
 
-		uint32 now = NowTs();
 
 		// ─────────────────────────────────────────────
 		// 1️⃣ 전체 누적 포인트 조회

@@ -171,7 +171,7 @@ namespace
             return;
         }
 
-        if (state.Expires <= GameTime::GetGameTime())
+        if (state.Expires <= static_cast<uint64>(GameTime::GetGameTime()))
         {
             state.Mode = SI_TRACES_BUFF_NONE;
             state.Expires = 0;
@@ -186,7 +186,7 @@ namespace
         if (state.Mode == SI_TRACES_BUFF_NONE)
             return false;
 
-        return state.Expires > GameTime::GetGameTime();
+        return state.Expires > static_cast<uint64>(GameTime::GetGameTime());
     }
 
     int32 GetSilithusTracesBuffDurationMs(SilithusTracesBuffState const& state)

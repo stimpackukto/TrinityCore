@@ -487,7 +487,7 @@ public:
             return true;
         }
 
-        static bool OnGossipSelect(Player* player, Creature* creature, uint32 sender, uint32 action, uint32 boxMoney = 0)
+        static bool OnGossipSelect(Player* player, Creature* creature, uint32 sender, uint32 action, uint32 /*boxMoney*/ = 0)
         {
             ClearGossipMenuFor(player);
             WorldSession* session = player->GetSession();

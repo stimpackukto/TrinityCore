@@ -95,7 +95,7 @@ namespace
 				return false;
 
 			// 마나가 충분하면 자동시전 로직이 처리하게 둔다.
-			if (pet->GetPower(POWER_MANA) >= powerCost)
+			if (pet->GetPower(POWER_MANA) >= static_cast<uint32>(powerCost))
 				return false;
 
 			// 여기까지 오면 이 주문은 "마나 부족" 때문에 못 쓰는 상태.

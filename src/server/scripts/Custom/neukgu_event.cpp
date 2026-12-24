@@ -179,7 +179,7 @@ static void SendNeukguHint()
     if (!g_Neukgu.active)
         return;
 
-	uint32 realmId = sConfigMgr->GetIntDefault("RealmID", 1);
+    uint32 realmId = sConfigMgr->GetIntDefault("RealmID", 1);
     if (realmId != 1)
         return;
 
@@ -323,7 +323,7 @@ public:
 
     void StartHintLoop()
 	{
-		_scheduler.Schedule(Hours(1), [this](TaskContext context)
+		_scheduler.Schedule(Hours(1), [](TaskContext context)
 		{
 			if (IsNeukguFrameRunning())
 				SendNeukguHint();
@@ -334,7 +334,7 @@ public:
 
     void StartExpireLoop()
     {
-        _scheduler.Schedule(Seconds(10), [this](TaskContext context)
+        _scheduler.Schedule(Seconds(10), [](TaskContext context)
         {
             if (IsNeukguFrameRunning())
             {
@@ -369,7 +369,7 @@ public:
 
 	void StartNearbyAlertLoop()
 	{
-		_scheduler.Schedule(Seconds(10), [this](TaskContext context)
+		_scheduler.Schedule(Seconds(10), [](TaskContext context)
 		{
 			if (!g_Neukgu.active || g_Neukgu.guid.IsEmpty())
 			{
@@ -453,7 +453,6 @@ public:
 
         uint32 delayMs = uint32(std::max<int64>(1000, int64(nextCheck - now) * 1000));
 
-        tm local = *localtime(&nextCheck);
 
         _scheduler.Schedule(Milliseconds(delayMs), [this](TaskContext /*context*/)
         {
@@ -470,7 +469,7 @@ public:
 
     void ScheduleTestSpawnCheck()
     {
-        _scheduler.Schedule(Seconds(60), [this](TaskContext /*context*/)
+        _scheduler.Schedule(Seconds(60), [](TaskContext /*context*/)
         {
             if (!IsNeukguFrameRunning())
 			{
@@ -508,7 +507,7 @@ public:
     }
 };
 
-static constexpr uint32 SPELL_NEUKGU_CAPTURE = 31368;
+[[maybe_unused]] static constexpr uint32 SPELL_NEUKGU_CAPTURE = 31368;
 static constexpr uint32 NEUKGU_CAPTURE_RATE  = 8000;
 
 class spell_neukgu_capture : public SpellScriptLoader
@@ -520,7 +519,7 @@ public:
     {
         PrepareAuraScript(spell_neukgu_capture_AuraScript);
 
-        void OnApply(AuraEffect const* aurEff, AuraEffectHandleModes /*mode*/)
+        void OnApply(AuraEffect const* /*aurEff*/, AuraEffectHandleModes /*mode*/)
         {
             Unit* caster = GetCaster();
             Unit* target = GetTarget();
@@ -533,7 +532,7 @@ public:
                 return;
         }
 
-        void OnRemove(AuraEffect const* aurEff, AuraEffectHandleModes /*mode*/)
+        void OnRemove(AuraEffect const* /*aurEff*/, AuraEffectHandleModes /*mode*/)
         {
             Unit* caster = GetCaster();
             Unit* target = GetTarget();
@@ -780,7 +779,7 @@ public:
 			return true;
         }
 
-		void UpdateAI(uint32 diff) override
+		void UpdateAI(uint32 /*diff*/) override
 		{
             if (g_Neukgu.summons)
                 me->SetPhaseMask(1, true);

@@ -256,7 +256,7 @@ namespace DailyContinentBoss
             bosses[0], bosses[1], bosses[2], bosses[3], dateYmd, questId);
     }
 
-    static void UpsertProgress(uint32 dateYmd, uint32 guid, uint32 questId, uint32 bossEntry, time_t now)
+    [[maybe_unused]] static void UpsertProgress(uint32 dateYmd, uint32 guid, uint32 questId, uint32 bossEntry, time_t now)
 {
     CharacterDatabase.PExecute(
         "INSERT INTO appdata.daily_boss_quest_progress "
@@ -266,7 +266,7 @@ namespace DailyContinentBoss
         dateYmd, guid, questId, bossEntry, uint32(now));
 }
 
-static uint32 CountDone(uint32 dateYmd, uint32 guid, uint32 questId)
+[[maybe_unused]] static uint32 CountDone(uint32 dateYmd, uint32 guid, uint32 questId)
 {
     QueryResult r = CharacterDatabase.PQuery(
         "SELECT COUNT(*) FROM appdata.daily_boss_quest_progress "

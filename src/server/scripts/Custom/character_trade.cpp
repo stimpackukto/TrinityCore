@@ -147,7 +147,7 @@ namespace
         return !payload.empty();
     }
 
-    static bool ReadCharacterTradePair(std::string const& text, std::string& first, std::string& second)
+    [[maybe_unused]] static bool ReadCharacterTradePair(std::string const& text, std::string& first, std::string& second)
     {
         size_t split = text.find(':');
         if (split == std::string::npos)
@@ -184,7 +184,7 @@ namespace
         return currencyType == CHARACTER_TRADE_CURRENCY_POINT;
     }
 
-    static char const* GetCharacterTradeCurrencyName(uint8 currencyType)
+    static char const* GetCharacterTradeCurrencyName(uint8 /*currencyType*/)
     {
         return "Point";
     }
@@ -288,7 +288,7 @@ namespace
         return true;
     }
 
-    static uint64 GetCharacterTradeSelectedBalance(uint8 currencyType, uint64 point, uint64 rpoint)
+    static uint64 GetCharacterTradeSelectedBalance(uint8 /*currencyType*/, uint64 point, uint64 /*rpoint*/)
     {
         return point;
     }
@@ -304,7 +304,7 @@ namespace
         return price >= fee ? price - fee : 0;
     }
 
-    static void CreditCharacterTradeCurrency(uint32 accountId, uint8 currencyType, uint64 amount)
+    static void CreditCharacterTradeCurrency(uint32 accountId, uint8 /*currencyType*/, uint64 amount)
     {
         LoginDatabase.DirectPExecute(
             "UPDATE appdata.account_data SET point = point + {} WHERE id = {}",
@@ -312,7 +312,7 @@ namespace
             accountId);
     }
 
-    static void DebitCharacterTradeCurrency(uint32 accountId, uint8 currencyType, uint64 amount)
+    static void DebitCharacterTradeCurrency(uint32 accountId, uint8 /*currencyType*/, uint64 amount)
     {
         LoginDatabase.DirectPExecute(
             "UPDATE appdata.account_data "

@@ -400,14 +400,14 @@ public:
 }
 
     // 치유 효과
-    void OnHeal(Unit* healer, Unit* reciever, uint32& gain) override
+    void OnHeal(Unit* /*healer*/, Unit* reciever, uint32& gain) override
 	{
 		if (HasGuildTech(reciever, "r3c"))
 			gain = AddPercentUInt32(gain, GUILD_TECH_HEAL_BONUS_PERCENT);
 	}
 
     // 최종 피해 처리
-    void OnDamage(Unit* attacker, Unit* victim, uint32& damage) override
+    void OnDamage(Unit* /*attacker*/, Unit* victim, uint32& damage) override
     {
         // core: 최후의 결의
         // 죽음에 이르는 피해를 받을 때 처리
@@ -4957,7 +4957,6 @@ namespace
         {
             Field* fields = result->Fetch();
             uint32 mapId = fields[0].GetUInt32();
-            uint32 damageMult = fields[1].GetUInt32();
             std::string mapName = GetRaidMapName(mapId);
             std::string shortText = GetRaidMapShortName(mapId);
             std::string title = "주간 공격대 -80%" + mapName;

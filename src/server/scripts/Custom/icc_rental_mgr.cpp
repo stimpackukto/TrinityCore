@@ -243,7 +243,6 @@ public:
 
 		uint32 charGuid = player->GetGUID().GetCounter();
 
-		bool hasRental = false;
 		uint32 minRemain = 0;
 
 		QueryResult r = CharacterDatabase.PQuery(

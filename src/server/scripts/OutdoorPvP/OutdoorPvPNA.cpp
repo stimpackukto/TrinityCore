@@ -60,9 +60,9 @@ uint32 const NA_GUARD_CHECK_TIME = 500; // every half second
 uint32 const NA_CUSTOM_STATE_SAVE_TIME = 1000; // one second
 uint32 const NA_NPC_ACTIVE_PHASE = 1;
 uint32 const NA_NPC_INACTIVE_PHASE = 2;
-uint32 const NA_SUPPORT_NPC_COUNT = 15;
-uint32 const NA_HORDE_NPC_MEMORY_SLOT_BASE = 3000;
-uint32 const NA_ALLIANCE_NPC_MEMORY_SLOT_BASE = 4000;
+[[maybe_unused]] uint32 const NA_SUPPORT_NPC_COUNT = 15;
+[[maybe_unused]] uint32 const NA_HORDE_NPC_MEMORY_SLOT_BASE = 3000;
+[[maybe_unused]] uint32 const NA_ALLIANCE_NPC_MEMORY_SLOT_BASE = 4000;
 uint32 const FLIGHT_NODES_NUM = 4;
 uint32 const FlightPathStartNodes[FLIGHT_NODES_NUM] = { 103, 105, 107, 109 };
 uint32 const FlightPathEndNodes[FLIGHT_NODES_NUM] = { 104, 106, 108, 110 };
@@ -81,7 +81,7 @@ std::vector<ObjectGuid> CustomHalaaAllianceGuardNpcGuids;
 
 static void SetNagrandServerBuffTeam(uint32 ownerTeam);
 
-uint32 const HalaaGuardTypes[NA_GUARDS_MAX] =
+[[maybe_unused]] uint32 const HalaaGuardTypes[NA_GUARDS_MAX] =
 {
     NA_NPC_GUARD_01,
     NA_NPC_GUARD_02,
@@ -471,7 +471,7 @@ go_type const AllianceControlGOs[NA_CONTROL_GO_NUM] =
     { 182300, 530, { -1650.1100f, 7732.5600f, -15.4505f, -2.809980f }, { 0.0f, 0.0f, 0.986286f, -0.165048f } }  //DESTROYED_HORDE_ROOST_EAST
 };
 
-static bool CustomHalaaGetControlGoTypeByEntry(uint32 ownerTeam, uint32 entry, uint32& goType)
+[[maybe_unused]] static bool CustomHalaaGetControlGoTypeByEntry(uint32 ownerTeam, uint32 entry, uint32& goType)
 {
     go_type const* gos = nullptr;
 
@@ -514,7 +514,7 @@ static bool CustomHalaaGetControlGoTypeByEntryAny(uint32 entry, uint32& goType)
     return false;
 }
 
-static uint32 CustomHalaaGetFlightSpellByRoost(uint32 roost)
+[[maybe_unused]] static uint32 CustomHalaaGetFlightSpellByRoost(uint32 roost)
 {
     switch (roost)
     {
@@ -1639,7 +1639,7 @@ bool OPvPCapturePointNA::Update(uint32 diff)
     else
         m_GuardCheckTimer -= diff;
 
-	OutdoorPvpWar_OnNagrandStateChanged(m_ControllingFaction, m_GuardsAlive);
+    OutdoorPvpWar_OnNagrandStateChanged(m_ControllingFaction, m_GuardsAlive);
 
     // 먼저 점령 지역 안의 activePlayers를 최신화한다.
     // diff 0이라 게이지 수치는 이동하지 않는다.
@@ -1719,7 +1719,6 @@ bool OPvPCapturePointNA::Update(uint32 diff)
 
 void OPvPCapturePointNA::ChangeState()
 {
-    uint32 artkit = 21;
     switch (m_State)
     {
         case OBJECTIVESTATE_NEUTRAL:
@@ -1728,12 +1727,10 @@ void OPvPCapturePointNA::ChangeState()
         case OBJECTIVESTATE_ALLIANCE:
             m_HalaaState = HALAA_A;
             FactionTakeOver(ALLIANCE, true);
-            artkit = 2;
             break;
         case OBJECTIVESTATE_HORDE:
             m_HalaaState = HALAA_H;
             FactionTakeOver(HORDE, true);
-            artkit = 1;
             break;
         case OBJECTIVESTATE_NEUTRAL_ALLIANCE_CHALLENGE:
             m_HalaaState = HALAA_N_A;
@@ -1743,11 +1740,9 @@ void OPvPCapturePointNA::ChangeState()
             break;
         case OBJECTIVESTATE_ALLIANCE_HORDE_CHALLENGE:
             m_HalaaState = HALAA_N_A;
-            artkit = 2;
             break;
         case OBJECTIVESTATE_HORDE_ALLIANCE_CHALLENGE:
             m_HalaaState = HALAA_N_H;
-            artkit = 1;
         break;
     }
 

@@ -71,7 +71,7 @@ namespace
      * The sabotage battlefield uses map 329 and phase mask 2.
      * Preserve the remaining one-member raid only for a manual leave.
      */
-    bool IsScourgeSabotageRaid(
+    [[maybe_unused]] bool IsScourgeSabotageRaid(
         Group const* group
     )
     {
@@ -289,7 +289,7 @@ void WorldSession::HandleGroupAcceptOpcode(WorldPacket& recvData)
     if (!group)
         return;
 
-	if (IsScourgeSabotagePartyLocked(
+    if (IsScourgeSabotagePartyLocked(
             GetPlayer()
         ))
     {

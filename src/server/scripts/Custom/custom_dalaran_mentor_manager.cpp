@@ -264,8 +264,6 @@ namespace
 
         Field* fields = result->Fetch();
 
-        uint32 menteeAccountId = fields[1].GetUInt32();
-        uint64 menteeCharacterGuid = fields[2].GetUInt64();
         std::string menteeCharacterName = fields[3].GetString();
         uint32 applicationFaction = fields[4].GetUInt32();
         std::string helpType = fields[5].GetString();
@@ -388,7 +386,6 @@ namespace
         Field* fields = result->Fetch();
 
         uint32 menteeAccountId = fields[1].GetUInt32();
-        uint64 menteeCharacterGuid = fields[2].GetUInt64();
         std::string menteeCharacterName = fields[3].GetString();
         uint32 applicationFaction = fields[4].GetUInt32();
         uint32 status = fields[5].GetUInt32();

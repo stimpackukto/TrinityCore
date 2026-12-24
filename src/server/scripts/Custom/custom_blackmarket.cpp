@@ -79,7 +79,7 @@ static constexpr uint32 SPAWN_DURATION_SEC       = 3600;    // 운영서버 영�
 static constexpr uint32 BM_TEST_REALM_ID         = 2;       // 테스트 서버 RealmID
 static constexpr uint32 BM_TEST_START_DELAY_SEC  = 120;     // 테스트 서버: 서버 시작 2분 후 경매 시작
 static constexpr uint32 BM_TEST_DURATION_SEC     = 120;     // 테스트 서버: 경매 2분 후 종료
-static constexpr uint32 BLACKMARKET_NPC_ENTRY    = 5000064;
+[[maybe_unused]] static constexpr uint32 BLACKMARKET_NPC_ENTRY    = 5000064;
 static constexpr uint32 BM_BID_FEE_GOLD          = 100;     // 입찰 수수료(고정 100골드)
 static constexpr uint64 BM_BID_FEE_COPPER        = uint64(BM_BID_FEE_GOLD) * GOLD;
 static constexpr uint32 BM_RP_REFUND_ITEM_ENTRY  = 823;     // "RP 환급 토큰" 템플릿(직접 DB에 생성)
@@ -196,7 +196,7 @@ static void DespawnBlackMarketNpc()
 }
 
 // ===== 유틸 =====
-static std::string EscapeShell(std::string s)
+[[maybe_unused]] static std::string EscapeShell(std::string s)
 {
     for (char& c : s)
         if (c == '\'' || c == '\"')
@@ -205,12 +205,12 @@ static std::string EscapeShell(std::string s)
     return s;
 }
 
-static void WritePartyChatToFile(uint32, std::string const&, uint32, uint32, std::string const&)
+[[maybe_unused]] static void WritePartyChatToFile(uint32, std::string const&, uint32, uint32, std::string const&)
 {
     // no-op
 }
 
-static void RefreshBlackMarketMailIfOnline(uint32 receiverGuidLow, char const* reason)
+[[maybe_unused]] static void RefreshBlackMarketMailIfOnline(uint32 receiverGuidLow, char const* reason)
 {
     if (receiverGuidLow == 0)
         return;

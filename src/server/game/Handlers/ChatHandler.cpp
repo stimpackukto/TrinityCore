@@ -396,44 +396,44 @@ void WorldSession::HandleChatMessage(ChatMsg type, Language lang, std::string ms
         return;
 
 
-	/// 🔥 GM 인터셉트 + 티켓 조건
-	if (msg.rfind("gm ", 0) == 0)
-	{
-		Player* player = GetPlayer();
-		if (!player)
-			return;
+    /// 🔥 GM 인터셉트 + 티켓 조건
+    if (msg.rfind("gm ", 0) == 0)
+    {
+        Player* player = GetPlayer();
+        if (!player)
+            return;
 
-		/// 🔥 티켓 체크 (핵심)
-		GmTicket* ticket = sTicketMgr->GetTicketByPlayer(player->GetGUID());
-		if (!ticket)
-			return; // ❗ 티켓 없으면 gm 무시 (일반 채팅으로 진행됨)
+        /// 🔥 티켓 체크 (핵심)
+        GmTicket* ticket = sTicketMgr->GetTicketByPlayer(player->GetGUID());
+        if (!ticket)
+            return; // ❗ 티켓 없으면 gm 무시 (일반 채팅으로 진행됨)
 
-		std::string content = msg.substr(3);
-		if (content.empty())
-			return;
+        std::string content = msg.substr(3);
+        if (content.empty())
+            return;
 
-		/// 🔥 DB 저장 (핵심)
-		CharacterDatabase.PExecute(
-			"INSERT INTO appdata.gm_chat_log (account_id, player_guid, message) VALUES ({}, {}, '{}')",
-			player->GetSession()->GetAccountId(),
-			player->GetGUID().GetCounter(),
-			content
-		);
+        /// 🔥 DB 저장 (핵심)
+        CharacterDatabase.PExecute(
+            "INSERT INTO appdata.gm_chat_log (account_id, player_guid, message) VALUES ({}, {}, '{}')",
+            player->GetSession()->GetAccountId(),
+            player->GetGUID().GetCounter(),
+            content
+        );
 
-		std::string gmMsg = "[GM에게보냄] " + content;
+        std::string gmMsg = "[GM에게보냄] " + content;
 
-		WorldPackets::Chat::Chat packet;
-                packet.SlashCmd = CHAT_MSG_MONSTER_WHISPER;
-                packet._Language = LANG_UNIVERSAL;
-                packet.SenderGUID = player->GetGUID();
-                packet.TargetGUID = player->GetGUID();
-                packet.SenderName = "GM";
-                packet.ChatText = gmMsg;
-                packet.ChatTag = CHAT_TAG_NONE;
-                SendPacket(packet.Write());
+        WorldPackets::Chat::Chat packet;
+        packet.SlashCmd = CHAT_MSG_MONSTER_WHISPER;
+        packet._Language = LANG_UNIVERSAL;
+        packet.SenderGUID = player->GetGUID();
+        packet.TargetGUID = player->GetGUID();
+        packet.SenderName = "GM";
+        packet.ChatText = gmMsg;
+        packet.ChatTag = CHAT_TAG_NONE;
+        SendPacket(packet.Write());
 
-		return; // 🔥 기존 채팅 완전 차단
-	}
+        return; // 🔥 기존 채팅 완전 차단
+    }
 
     // Our Warden module also uses SendAddonMessage as a way to communicate Lua check results to the server, see if this is that
     if ((type == CHAT_MSG_GUILD) && (lang == LANG_ADDON))

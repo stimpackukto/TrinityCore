@@ -54,11 +54,11 @@ void WorldSession::HandleAuctionHelloOpcode(WorldPackets::AuctionHouse::AuctionH
     if (GetPlayer()->HasUnitState(UNIT_STATE_DIED))
         GetPlayer()->RemoveAurasByType(SPELL_AURA_FEIGN_DEATH);
 
-	uint32 accountId = GetPlayer()->GetSession()->GetAccountId();
-	uint32 rp = GetRP(accountId);
-	ChatHandler(_player->GetSession()).PSendSysMessage("경매장에 사용되는 화폐는 1코페 => 1RP 를 의미 합니다.\n1골드 1실버 는 10100RP입니다.\n무기 장비는 보증금이 5000RP 고정 입니다.\n\n현재 RP: %lld ", rp);
+    uint32 accountId = GetPlayer()->GetSession()->GetAccountId();
+    uint32 rp = GetRP(accountId);
+    ChatHandler(_player->GetSession()).PSendSysMessage("경매장에 사용되는 화폐는 1코페 => 1RP 를 의미 합니다.\n1골드 1실버 는 10100RP입니다.\n무기 장비는 보증금이 5000RP 고정 입니다.\n\n현재 RP: %lld ", rp);
 
-	SendAuctionHello(hello.Guid, unit);
+    SendAuctionHello(hello.Guid, unit);
 }
 
 //this void causes that auction window is opened
@@ -677,7 +677,7 @@ void WorldSession::HandleAuctionRemoveItem(WorldPacket& recvData)
 			pItem->SetBinding(false);
             if (auction->bidder)                            // If we have a bidder, we have to send him the money he paid
             {
-                uint32 auctionCut = auction->GetAuctionCut();
+                (void)auction->GetAuctionCut();
                 sAuctionMgr->SendAuctionCancelledToBidderMail(auction, trans, pItem);
             }
 

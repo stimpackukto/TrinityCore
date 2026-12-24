@@ -65,7 +65,7 @@ bool SubtractRP(uint32 accountId, uint32 amount)
     // 👉 이전 값보다 줄었는지 확인해야 하지만
     // 간단히 amount 이상 있었는지만 재확인
     // (조건부 UPDATE 때문에 안전)
-    Field* fields = result->Fetch();
+    (void)result->Fetch();
 
     // 👉 여기서는 단순 성공 처리
     return true;
@@ -159,7 +159,7 @@ void LogAuctionHistory(uint32 accountId, uint32 guid, uint32 auctionId, uint32 i
 	LoginDatabase.Execute(updateSell.c_str());
 }
 
-void UpdateAuctionHistory(uint32 accountId, uint32 auctionId, std::string type, bool claimable)
+void UpdateAuctionHistory(uint32 accountId, uint32 auctionId, std::string type, bool /*claimable*/)
 {
 	uint32 realmId = sConfigMgr->GetIntDefault("RealmID", 1);
     if (realmId != 1)
