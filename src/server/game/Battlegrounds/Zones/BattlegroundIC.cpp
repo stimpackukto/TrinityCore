@@ -30,7 +30,10 @@
 #include "Transport.h"
 #include "Vehicle.h"
 #include "WorldStatePackets.h"
+#include "Random.h"
+#include "ObjectMgr.h"
 #include <algorithm>
+#include <cmath>
 
 void BattlegroundICScore::BuildObjectivesBlock(WorldPackets::Battleground::PVPLogData_Player& playerData)
 {
@@ -41,6 +44,7 @@ BattlegroundIC::BattlegroundIC()
 {
     BgObjects.resize(MAX_NORMAL_GAMEOBJECTS_SPAWNS + MAX_AIRSHIPS_SPAWNS + MAX_HANGAR_TELEPORTERS_SPAWNS + MAX_FORTRESS_TELEPORTERS_SPAWNS + MAX_HANGAR_TELEPORTER_EFFECTS_SPAWNS + MAX_FORTRESS_TELEPORTER_EFFECTS_SPAWNS);
     BgCreatures.resize(MAX_NORMAL_NPCS_SPAWNS + MAX_WORKSHOP_SPAWNS + MAX_DOCKS_SPAWNS + MAX_SPIRIT_GUIDES_SPAWNS + MAX_HANGAR_NPCS_SPAWNS + RegroupNpcCount * 2);
+    BgCreatures.resize(std::max<std::size_t>(BgCreatures.size(), FirstGuard + NODE_TYPE_GRAVEYARD_A * UnitSlots));
 
     for (uint8 i = 0; i < 2; ++i)
         factionReinforcements[i] = MAX_REINFORCEMENTS;
@@ -266,7 +270,11 @@ void BattlegroundIC::PostUpdateImpl(uint32 diff)
         return;
 
     if (IsPersistentIsle())
+    {
         UpdateRegroupAreas();
+        if (outpostsEnabled)
+            UpdateOutposts(diff);
+    }
 
     // Persistent keeps retain their closed gate visuals instead of swapping to damaged models.
     if (!IsPersistentIsle() && !doorsClosed)
@@ -400,6 +408,8 @@ void BattlegroundIC::PostUpdateImpl(uint32 diff)
                 nodePoint[i].needChange = false;
                 nodePoint[i].timer = BANNER_STATE_CHANGE_TIME;
                 SavePersistentNode(i);
+                if (IsPersistentIsle() && outpostsEnabled && i < NODE_TYPE_GRAVEYARD_A)
+                    CreditOutpost(i);
             } else nodePoint[i].timer -= diff;
         }
     }
@@ -599,6 +609,14 @@ bool BattlegroundIC::SetupBattleground()
         GetBGObject(BG_IC_GO_ALLIANCE_BANNER)->SetFlag(GO_FLAG_NOT_SELECTABLE);
         GetBGObject(BG_IC_GO_HORDE_BANNER)->SetFlag(GO_FLAG_NOT_SELECTABLE);
         SpawnRegroupNPCs();
+        outpostsEnabled = true;
+        for (uint32 id = 9246300; id < 9246300 + 3 * NODE_TYPE_GRAVEYARD_A; ++id)
+            if (!sObjectMgr->GetCreatureTemplate(id))
+            {
+                TC_LOG_ERROR("bg.battleground", "Persistent Isle: missing squad template {}, disabling outposts. Apply world SQL.", id);
+                outpostsEnabled = false;
+                break;
+            }
         if (!LoadPersistentNodes())
             return false;
     }
@@ -664,6 +682,21 @@ void BattlegroundIC::EventPlayerClickedOnFlag(Player* player, GameObject* target
             // THIS SHOULD NEEVEER HAPPEN
             if (nodePoint[i].faction == player->GetTeamId())
                 return;
+
+            if (IsPersistentIsle() && outpostsEnabled && !nodePoint[i].needChange)
+            {
+                if (!outposts[i].ready || HasGuards(i))
+                {
+                    ChatHandler(player->GetSession()).SendSysMessage("거점 수비대를 모두 처치해야 깃발을 사용할 수 있습니다.");
+                    return;
+                }
+                if (outposts[i].attacked)
+                {
+                    NeutralizeOutpost(i);
+                    return;
+                }
+                ClearOutpost(i);
+            }
 
             uint32 nextBanner = GetNextBanner(&nodePoint[i], player->GetTeamId(), false);
 
@@ -1177,4 +1210,182 @@ bool BattlegroundIC::IsSpellAllowed(uint32 spellId, Player const* player) const
     }
 
     return true;
+}
+
+void BattlegroundIC::ClearOutpost(uint8 index)
+{
+    for (uint32 slot = 0; slot < UnitSlots; ++slot)
+        DelCreature(FirstGuard + index * UnitSlots + slot);
+    outposts[index] = {};
+}
+
+bool BattlegroundIC::SpawnSquad(uint8 index, bool raid)
+{
+    ICNodePoint const& node = nodePoint[index];
+    GameObject* flag = GetBGObject(node.gameobject_type);
+    if (!flag)
+        return false;
+
+    uint32 const first = FirstGuard + index * UnitSlots + (raid ? GuardCount : 0);
+    uint32 const count = raid ? RaiderCount : GuardCount;
+    uint32 const faction = raid || node.faction == TEAM_NEUTRAL ? 14 : BG_IC_Factions[node.faction];
+    float const angle = float(urand(0, 359)) * 0.017453293f;
+    for (uint32 i = 0; i < count; ++i)
+    {
+        float const direction = angle + (raid ? 0.14f : 1.5707963f) * i;
+        float const radius = raid ? 22.0f : 6.0f;
+        float const x = flag->GetPositionX() + radius * std::cos(direction);
+        float const y = flag->GetPositionY() + radius * std::sin(direction);
+        float const base = flag->GetPositionZ();
+        float const ground = GetBgMap()->GetHeight(PHASEMASK_NORMAL, x, y, base + 6, true, 15);
+        float const z = std::abs(ground - base) < 8 ? ground : base;
+        uint32 const entry = 9246300 + 3 * index + (raid ? 2 : (i == 0 ? 1 : 0));
+        Creature* npc = AddCreature(entry, first + i, x, y, z, direction + 3.141593f, TEAM_NEUTRAL, RESPAWN_ONE_DAY);
+        if (!npc)
+        {
+            for (uint32 j = 0; j < i; ++j)
+                DelCreature(first + j);
+            return false;
+        }
+        npc->SetFaction(faction);
+        npc->SetReactState(REACT_AGGRESSIVE);
+        npc->setActive(true);
+    }
+    return true;
+}
+
+bool BattlegroundIC::HasGuards(uint8 index)
+{
+    for (uint32 i = 0; i < GuardCount; ++i)
+        if (Creature* npc = GetBGCreature(FirstGuard + index * UnitSlots + i, false))
+            if (npc->IsAlive())
+                return true;
+    return false;
+}
+
+void BattlegroundIC::CreditOutpost(uint8 index)
+{
+    GameObject* flag = GetBGObject(nodePoint[index].gameobject_type);
+    if (!flag)
+        return;
+    for (auto const& member : GetPlayers())
+        if (Player* player = ObjectAccessor::FindPlayer(member.first))
+            if (player->GetTeamId() == nodePoint[index].faction && player->IsAlive() &&
+                player->IsWithinDistInMap(flag, 80.0f) && player->GetQuestStatus(62840 + index) == QUEST_STATUS_INCOMPLETE)
+                player->KilledMonsterCredit(9246320 + index);
+}
+
+void BattlegroundIC::NeutralizeOutpost(uint8 index)
+{
+    ICNodePoint& node = nodePoint[index];
+    GameObject* flag = GetBGObject(node.gameobject_type);
+    if (!flag)
+        return;
+    Position const pos = *flag;
+    DelObject(node.gameobject_type);
+    if (!AddObject(node.gameobject_type, nodePointInitial[index].gameobject_entry, pos, 0, 0, 0, 0, RESPAWN_ONE_DAY))
+    {
+        EndNow();
+        return;
+    }
+
+    ClearOutpost(index);
+    if (index == NODE_TYPE_QUARRY || index == NODE_TYPE_REFINERY)
+        RemoveAuraOnTeam(index == NODE_TYPE_QUARRY ? SPELL_QUARRY : SPELL_OIL_REFINERY,
+            node.faction == TEAM_ALLIANCE ? ALLIANCE : HORDE);
+    else
+    {
+        uint32 const guide = BG_IC_NPC_SPIRIT_GUIDE_1 + index - 2;
+        // The existing loss handler expects the incoming faction.
+        node.faction = node.faction == TEAM_ALLIANCE ? TEAM_HORDE : TEAM_ALLIANCE;
+        if (index != NODE_TYPE_HANGAR || (gunshipAlliance && gunshipHorde))
+            HandleContestedNodes(&node);
+        node = nodePointInitial[index];
+        RelocateDeadPlayers(BgCreatures[guide]);
+        DelCreature(guide);
+    }
+    node = nodePointInitial[index];
+    UpdateNodeWorldState(&node);
+    SavePersistentNode(index);
+}
+
+void BattlegroundIC::UpdateOutposts(uint32 diff)
+{
+    if (outpostTick > diff)
+    {
+        outpostTick -= diff;
+        return;
+    }
+    outpostTick = 1000;
+    for (uint8 index = 0; index < NODE_TYPE_GRAVEYARD_A; ++index)
+    {
+        if (nodePoint[index].needChange)
+            continue;
+        Outpost& state = outposts[index];
+        if (state.delay)
+            --state.delay;
+        if (!state.ready)
+        {
+            if (!state.delay)
+            {
+                state.ready = SpawnSquad(index, false);
+                state.delay = state.ready ? urand(300, 900) : 30;
+            }
+            continue;
+        }
+        if (nodePoint[index].faction == TEAM_NEUTRAL)
+            continue;
+
+        if (!state.attacked)
+        {
+            if (state.delay || !HasGuards(index))
+                continue;
+            state.attacked = SpawnSquad(index, true);
+            if (state.attacked)
+            {
+                static char const* const warnings[] = {
+                    "정제소가 습격받고 있습니다!", "채석장이 습격받고 있습니다!", "부두가 습격받고 있습니다!",
+                    "격납고가 습격받고 있습니다!", "작업장이 습격받고 있습니다!"
+                };
+                for (auto const& member : GetPlayers())
+                    if (Player* player = ObjectAccessor::FindPlayer(member.first))
+                        if (player->GetMap() == GetBgMap() && player->GetTeamId() == nodePoint[index].faction)
+                            ChatHandler(player->GetSession()).SendSysMessage(warnings[index]);
+            }
+            else
+            {
+                state.delay = 30;
+                continue;
+            }
+        }
+        if (!HasGuards(index))
+        {
+            NeutralizeOutpost(index);
+            continue;
+        }
+
+        uint32 const first = FirstGuard + index * UnitSlots;
+        bool alive = false;
+        for (uint32 i = 0; i < RaiderCount; ++i)
+        {
+            Creature* raider = GetBGCreature(first + GuardCount + i, false);
+            if (!raider || !raider->IsAlive())
+                continue;
+            alive = true;
+            if (raider->GetVictim())
+                continue;
+            for (uint32 j = 0; j < GuardCount; ++j)
+                if (Creature* guard = GetBGCreature(first + (i + j) % GuardCount, false))
+                    if (guard->IsAlive())
+                    {
+                        raider->AI()->AttackStart(guard);
+                        break;
+                    }
+        }
+        if (!alive)
+        {
+            CreditOutpost(index);
+            ClearOutpost(index);
+        }
+    }
 }

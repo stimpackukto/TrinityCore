@@ -988,6 +988,26 @@ class BattlegroundIC : public Battleground
         bool LoadPersistentNodes();
         void SavePersistentNode(uint8 index);
 
+        static constexpr uint32 GuardCount = 4;
+        static constexpr uint32 RaiderCount = 6;
+        static constexpr uint32 UnitSlots = GuardCount + RaiderCount;
+        static constexpr uint32 FirstGuard = BG_IC_NPC_SPIRIT_GUIDE_7 + 1 + 2 * RegroupNpcCount;
+        struct Outpost
+        {
+            uint32 delay = 0;
+            bool ready = false;
+            bool attacked = false;
+        };
+        Outpost outposts[NODE_TYPE_GRAVEYARD_A];
+        bool outpostsEnabled = false;
+        uint32 outpostTick = 0;
+        void ClearOutpost(uint8 index);
+        bool SpawnSquad(uint8 index, bool raid);
+        void UpdateOutposts(uint32 diff);
+        void NeutralizeOutpost(uint8 index);
+        void CreditOutpost(uint8 index);
+        bool HasGuards(uint8 index);
+
         uint32 closeFortressDoorsTimer;
         bool doorsClosed;
         uint32 docksTimer;
