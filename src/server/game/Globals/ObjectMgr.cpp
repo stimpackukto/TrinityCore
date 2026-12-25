@@ -19,6 +19,7 @@
 #include "AchievementMgr.h"
 #include "ArenaTeamMgr.h"
 #include "Bag.h"
+#include "BlackMarketRefund.h"
 #include "Chat.h"
 #include "Containers.h"
 #include "CreatureAIFactory.h"
@@ -6359,6 +6360,28 @@ void ObjectMgr::ReturnOrDeleteOldMails(bool serverUp)
         {
             // read items from cache
             m->items.swap(itemsCache[m->messageID]);
+
+            // Legacy black-market auction attachments carry an RP obligation.
+            // Keep the entire mail for review/retry if payment cannot be verified.
+            if (m->messageType == MAIL_AUCTION && m->sender == 7)
+            {
+                bool keep = false;
+                for (auto const& attachment : m->items)
+                    if (attachment.item_template == BlackMarketRP::TokenEntry &&
+                        !BlackMarketRP::SettleExpiredToken(m->messageID, receiver, attachment.item_guid))
+                    {
+                        TC_LOG_ERROR("custom", "[BM] Retaining expired mail {} for token {} (receiver {})",
+                            m->messageID, attachment.item_guid, receiver);
+                        keep = true;
+                        break;
+                    }
+
+                if (keep)
+                {
+                    delete m;
+                    continue;
+                }
+            }
 
             // if it is mail from non-player, or if it's already return mail, it shouldn't be returned, but deleted
             if (m->messageType != MAIL_NORMAL || (m->checked & (MAIL_CHECK_MASK_COD_PAYMENT | MAIL_CHECK_MASK_RETURNED | MAIL_CHECK_MASK_NOT_RETURNABLE)))

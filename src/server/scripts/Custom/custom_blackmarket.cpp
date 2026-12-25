@@ -1,15 +1,16 @@
 /*
  * Custom BlackMarket System
+ * Current settlement: automatic account refunds; old RP tokens remain redeemable.
  *
  * Custom Update - 2026-06-24
  * - 입찰 성공 기준을 blackmarket_auction.current_bid / bidder_guid / bid_count 로 고정
  * - appdata.blackmarket_rp_bids 는 입찰 기록 / 유찰자 환급 추적용으로만 사용
  * - 경매 종료 시 낙찰품은 blackmarket_auction 기준으로 우편 발송
- * - 유찰자는 appdata.blackmarket_rp_bids 기준으로 RP 환급 토큰 발송
+ * - 유찰자는 계정으로 RP 자동 환급, 우편으로 결과 안내
  *
  * Custom Update - 2026-07-03
  * - 테스트 서버(RealmID=2)는 서버 시작 2분 후 경매 시작
- * - 테스트 서버(RealmID=2)는 기존 active 경매 복구 없이 새 테스트 경매 예약
+ * - 테스트 서버도 미정산 경매를 복구한 후 종료 처리
  * - 테스트 서버(RealmID=2)는 경매 영업/종료 시간을 2분으로 단축
  * - 테스트 서버(RealmID=2)는 앱 FCM 알림 발송 제외
  *
@@ -53,6 +54,7 @@
 #include "StringFormat.h"
 #include "Channel.h"
 #include "ChannelMgr.h"
+#include "BlackMarketRefund.h"
 #include "CustomRP.h"
 
 #include <unordered_map>
@@ -79,10 +81,9 @@ static constexpr uint32 SPAWN_DURATION_SEC       = 3600;    // 운영서버 영�
 static constexpr uint32 BM_TEST_REALM_ID         = 2;       // 테스트 서버 RealmID
 static constexpr uint32 BM_TEST_START_DELAY_SEC  = 120;     // 테스트 서버: 서버 시작 2분 후 경매 시작
 static constexpr uint32 BM_TEST_DURATION_SEC     = 120;     // 테스트 서버: 경매 2분 후 종료
-[[maybe_unused]] static constexpr uint32 BLACKMARKET_NPC_ENTRY    = 5000064;
+static constexpr uint32 BLACKMARKET_NPC_ENTRY    = 5000064;
 static constexpr uint32 BM_BID_FEE_GOLD          = 100;     // 입찰 수수료(고정 100골드)
 static constexpr uint64 BM_BID_FEE_COPPER        = uint64(BM_BID_FEE_GOLD) * GOLD;
-static constexpr uint32 BM_RP_REFUND_ITEM_ENTRY  = 823;     // "RP 환급 토큰" 템플릿(직접 DB에 생성)
 static constexpr uint32 BM_GADGETZAN_PORTAL_ENTRY = 244606;
 static constexpr uint32 BM_GADGETZAN_PORTAL_GUID  = 167115;
 static constexpr uint32 BM_GADGETZAN_PORTAL_PHASE_ACTIVE = 1;
@@ -231,52 +232,7 @@ static void DespawnBlackMarketNpc()
     }
 }
 
-static bool RestoreAuctionBidStateIfOwned(
-    uint32 auctionId,
-    uint64 expectedBidRP,
-    uint32 expectedBidderGuid,
-    uint64 oldBidRP,
-    uint32 oldBidderGuid,
-    uint32 oldBidCount,
-    uint32 oldEndTime,
-    uint32 oldExtendCount)
-{
-    std::string restoreAuction = Trinity::StringFormat(
-        "UPDATE blackmarket_auction "
-        "SET current_bid={}, bidder_guid={}, bid_count={}, end_time={}, extend_count={} "
-        "WHERE auction_id={} "
-        "AND auction_status='active' "
-        "AND current_bid={} "
-        "AND bidder_guid={}",
-        static_cast<uint64_t>(oldBidRP),
-        oldBidderGuid,
-        oldBidCount,
-        oldEndTime,
-        oldExtendCount,
-        auctionId,
-        static_cast<uint64_t>(expectedBidRP),
-        expectedBidderGuid
-    );
-
-    WorldDatabase.DirectExecute(restoreAuction.c_str());
-
-    std::string checkAuction = Trinity::StringFormat(
-        "SELECT current_bid, bidder_guid "
-        "FROM blackmarket_auction "
-        "WHERE auction_id={} "
-        "AND current_bid={} "
-        "AND bidder_guid={} "
-        "LIMIT 1",
-        auctionId,
-        static_cast<uint64_t>(oldBidRP),
-        oldBidderGuid
-    );
-
-    if (QueryResult rCheck = WorldDatabase.Query(checkAuction.c_str()))
-        return true;
-
-    return false;
-}
+static bool s_BlackMarketReady = false;
 
 // ============================================================================
 //                       NPC: Auctioneer (Gossip & Bidding)
@@ -443,6 +399,12 @@ public:
 
             if (action == ACTION_BID_INPUT)
             {
+                if (!s_BlackMarketReady)
+                {
+                    player->GetSession()->SendNotification("암시장 정산 시스템을 확인 중입니다.");
+                    CloseGossipMenuFor(player);
+                    return true;
+                }
                 GuidKey key = player->GetGUID().GetRawValue();
                 if (!g_AuctionSelections.count(key))
                 {
@@ -472,9 +434,8 @@ public:
                 uint32 oldBidRP = 0;
                 {
                     std::string qOld = Trinity::StringFormat(
-                        "SELECT bid_rp FROM appdata.blackmarket_rp_bids "
-                        "WHERE auction_id={} AND account_id={}",
-                        auctionId, accountId
+                        "SELECT bid_rp FROM {} WHERE auction_id={} AND account_id={} AND status=0",
+                        BlackMarketRP::Bids(), auctionId, accountId
                     );
 
                     if (QueryResult rOld = CharacterDatabase.Query(qOld.c_str()))
@@ -608,195 +569,44 @@ public:
                     newExtendCount = oldExtendCount + 1;
                 }
 
-                // 1) 실제 경매 본체를 먼저 갱신한다.
+                // Do not mix an in-flight legacy test auction with a new realm's
+                // empty bid table. The old shared rows require manual attribution.
+                if (curBid && !WorldDatabase.PQuery(
+                    "SELECT 1 FROM {} WHERE auction_id={} AND character_guid={} AND bid_rp={} AND status=0",
+                    BlackMarketRP::Bids(), auctionId, oldBidderGuid, curBid))
                 {
-                    std::string sqlUpd = Trinity::StringFormat(
-                        "UPDATE blackmarket_auction "
-                        "SET current_bid={}, bidder_guid={}, bid_count=IFNULL(bid_count,0)+1, "
-                        "    end_time={}, extend_count={} "
-                        "WHERE auction_id={} "
-                        "AND auction_status='active' "
-                        "AND end_time > UNIX_TIMESTAMP() "
-                        "AND current_bid={} "
-                        "AND IFNULL(bidder_guid,0)={} "
-                        "AND IFNULL(bid_count,0)={} "
-                        "AND end_time={} "
-                        "AND IFNULL(extend_count,0)={} "
-                        "AND current_bid < {}",
-                        static_cast<uint64_t>(bidRP),
-                        guidLo,
-                        newEndTime,
-                        newExtendCount,
-                        auctionId,
-                        static_cast<uint64_t>(curBid),
-                        oldBidderGuid,
-                        oldBidCount,
-                        oldEndTime,
-                        oldExtendCount,
-                        static_cast<uint64_t>(bidRP)
-                    );
-
-                    WorldDatabase.DirectExecute(sqlUpd.c_str());
-                }
-
-                // 2) blackmarket_auction 갱신이 실제로 되었는지 확인한다.
-                bool auctionSaved = false;
-                {
-                    std::string checkAuction = Trinity::StringFormat(
-                        "SELECT current_bid, bidder_guid "
-                        "FROM blackmarket_auction "
-                        "WHERE auction_id={} "
-                        "AND auction_status='active' "
-                        "AND current_bid={} "
-                        "AND bidder_guid={} "
-                        "LIMIT 1",
-                        auctionId,
-                        static_cast<uint64_t>(bidRP),
-                        guidLo
-                    );
-
-                    if (QueryResult rCheck = WorldDatabase.Query(checkAuction.c_str()))
-                        auctionSaved = true;
-                }
-
-                if (!auctionSaved)
-                {
-                    player->GetSession()->SendNotification("입찰 처리에 실패했습니다. 다시 시도해주세요.");
+                    player->GetSession()->SendNotification("기존 입찰 내역 확인이 필요하여 입찰을 중단했습니다.");
                     CloseGossipMenuFor(player);
                     return true;
                 }
 
-                // 3) 경매 본체 갱신이 확인된 뒤 RP를 차감한다.
-                bool rpSaved = false;
+                // Reserve an empty slot without debiting RP. A rejected first bid
+                // can leave a zero row, which never qualifies for settlement.
+                std::string reserve = Trinity::StringFormat(
+                    "INSERT INTO {} (auction_id,account_id,character_guid,bid_rp,created_at,updated_at,status,token_item_guid) "
+                    "VALUES ({},{},{},0,{},{},0,0) ON DUPLICATE KEY UPDATE account_id=account_id",
+                    BlackMarketRP::Bids(), auctionId, accountId, guidLo, nowTs, nowTs);
+                WorldDatabase.DirectExecute(reserve.c_str());
+
+                // The world and appdata schemas already share this connection.
+                // Commit the auction, the account debit and the bid together.
+                std::string place = Trinity::StringFormat(
+                    "UPDATE blackmarket_auction w JOIN {} b ON b.auction_id=w.auction_id "
+                    "JOIN appdata.account_data a ON a.id=b.account_id "
+                    "SET w.current_bid={},w.bidder_guid={},w.bid_count=IFNULL(w.bid_count,0)+1,"
+                    "w.end_time={},w.extend_count={},a.reg_point=a.reg_point-{},"
+                    "b.bid_rp={},b.character_guid={},b.updated_at={} "
+                    "WHERE w.auction_id={} AND w.auction_status='active' AND w.end_time>UNIX_TIMESTAMP() "
+                    "AND w.current_bid={} AND IFNULL(w.bidder_guid,0)={} AND IFNULL(w.bid_count,0)={} "
+                    "AND w.end_time={} AND IFNULL(w.extend_count,0)={} "
+                    "AND b.account_id={} AND b.bid_rp={} AND b.status=0 AND b.token_item_guid=0 "
+                    "AND a.reg_point>={}",
+                    BlackMarketRP::Bids(), bidRP, guidLo, newEndTime, newExtendCount, needRP,
+                    bidRP, guidLo, nowTs, auctionId, curBid, oldBidderGuid, oldBidCount,
+                    oldEndTime, oldExtendCount, accountId, oldBidRP, needRP);
+                if (!WorldDatabase.DirectExecuteAndCheckAffectedRows(place.c_str(), 3))
                 {
-                    std::string updRP = Trinity::StringFormat(
-                        "UPDATE appdata.account_data "
-                        "SET reg_point = reg_point - {} "
-                        "WHERE id={} AND reg_point={} AND reg_point >= {}",
-                        needRP,
-                        accountId,
-                        curAccountRP,
-                        needRP
-                    );
-
-                    CharacterDatabase.DirectExecute(updRP.c_str());
-
-                    std::string checkRP = Trinity::StringFormat(
-                        "SELECT reg_point "
-                        "FROM appdata.account_data "
-                        "WHERE id={} AND reg_point={} "
-                        "LIMIT 1",
-                        accountId,
-                        curAccountRP - needRP
-                    );
-
-                    if (QueryResult rCheck = CharacterDatabase.Query(checkRP.c_str()))
-                        rpSaved = true;
-                }
-
-                if (!rpSaved)
-                {
-                    RestoreAuctionBidStateIfOwned(
-                        auctionId,
-                        bidRP,
-                        guidLo,
-                        curBid,
-                        oldBidderGuid,
-                        oldBidCount,
-                        oldEndTime,
-                        oldExtendCount
-                    );
-
-                    TC_LOG_ERROR(
-                        "custom",
-                        "[BM] RP 차감 실패로 입찰 롤백: auctionId={}, accountId={}, guidLo={}, bidRP={}, needRP={}",
-                        auctionId,
-                        accountId,
-                        guidLo,
-                        static_cast<uint64_t>(bidRP),
-                        needRP
-                    );
-
-                    player->GetSession()->SendNotification("RP 차감 처리에 실패했습니다. 다시 시도해주세요.");
-                    CloseGossipMenuFor(player);
-                    return true;
-                }
-
-                // 4) 입찰 기록은 환급 추적용으로 저장한다.
-                {
-                    std::string upsert = Trinity::StringFormat(
-                        "INSERT INTO appdata.blackmarket_rp_bids "
-                        "(auction_id, account_id, character_guid, bid_rp, created_at, updated_at, status, token_item_guid) "
-                        "VALUES ({}, {}, {}, {}, {}, {}, 0, 0) "
-                        "ON DUPLICATE KEY UPDATE "
-                        "  bid_rp=VALUES(bid_rp), "
-                        "  character_guid=VALUES(character_guid), "
-                        "  updated_at=VALUES(updated_at), "
-                        "  status=0, "
-                        "  token_item_guid=0",
-                        auctionId,
-                        accountId,
-                        guidLo,
-                        static_cast<uint32>(bidRP),
-                        nowTs,
-                        nowTs
-                    );
-
-                    CharacterDatabase.DirectExecute(upsert.c_str());
-                }
-
-                // 5) 보조 기록 저장 확인. 실패 시 RP와 경매 본체를 되돌린다.
-                bool bidLogSaved = false;
-                {
-                    std::string checkBidLog = Trinity::StringFormat(
-                        "SELECT bid_rp "
-                        "FROM appdata.blackmarket_rp_bids "
-                        "WHERE auction_id={} AND account_id={} AND bid_rp={} "
-                        "LIMIT 1",
-                        auctionId,
-                        accountId,
-                        static_cast<uint32>(bidRP)
-                    );
-
-                    if (QueryResult rCheck = CharacterDatabase.Query(checkBidLog.c_str()))
-                        bidLogSaved = true;
-                }
-
-                if (!bidLogSaved)
-                {
-                    {
-                        std::string refundRP = Trinity::StringFormat(
-                            "UPDATE appdata.account_data "
-                            "SET reg_point = reg_point + {} "
-                            "WHERE id={}",
-                            needRP,
-                            accountId
-                        );
-
-                        CharacterDatabase.DirectExecute(refundRP.c_str());
-                    }
-
-                    RestoreAuctionBidStateIfOwned(
-                        auctionId,
-                        bidRP,
-                        guidLo,
-                        curBid,
-                        oldBidderGuid,
-                        oldBidCount,
-                        oldEndTime,
-                        oldExtendCount
-                    );
-
-                    TC_LOG_ERROR(
-                        "custom",
-                        "[BM] 입찰 로그 저장 실패로 롤백: auctionId={}, accountId={}, guidLo={}, bidRP={}",
-                        auctionId,
-                        accountId,
-                        guidLo,
-                        static_cast<uint64_t>(bidRP)
-                    );
-
-                    player->GetSession()->SendNotification("입찰 기록 저장에 실패했습니다. RP는 환급되었습니다.");
+                    player->GetSession()->SendNotification("입찰을 확인하지 못했습니다. 현재 입찰가와 RP 잔액을 확인해주세요.");
                     CloseGossipMenuFor(player);
                     return true;
                 }
@@ -898,7 +708,6 @@ public:
 //                           Scheduler: Close auctions
 // ============================================================================
 static constexpr uint32 BM_AUCTION_MAIL_SENDER_ID = 7;
-static constexpr uint32 BM_AUCTION_MAIL_OUTBIDDED = 0;
 static constexpr uint32 BM_AUCTION_MAIL_WON       = 1;
 
 static Player* FindBlackMarketMailReceiver(uint32 receiverGuidLow)
@@ -938,6 +747,180 @@ static std::string BuildBlackMarketAuctionWonMailBody(uint64 bidRP)
     );
 }
 
+static void AuditBlackMarketBids()
+{
+    using namespace BlackMarketRP;
+    std::string sql = Trinity::StringFormat(
+        "SELECT b.auction_id,b.account_id,b.character_guid,b.bid_rp,b.token_item_guid,b.status,"
+        "(SELECT COUNT(*) FROM {} t WHERE t.token_item_guid=b.token_item_guid AND t.status=2) AS tokens "
+        "FROM {} b LEFT JOIN item_instance i ON i.guid=b.token_item_guid AND i.itemEntry={} "
+        "WHERE (b.status=2 AND (i.guid IS NULL OR b.token_item_guid=0 OR "
+        "(SELECT COUNT(*) FROM {} d WHERE d.token_item_guid=b.token_item_guid AND d.status=2)>1)) "
+        "OR (b.status=0 AND b.bid_rp>0)", Bids(), Bids(), TokenEntry, Bids());
+    if (QueryResult rows = CharacterDatabase.Query(sql.c_str()))
+    {
+        do
+        {
+            Field* f = rows->Fetch();
+            Refund r{ f[0].GetUInt32(), f[1].GetUInt32(), f[2].GetUInt32(), f[3].GetUInt32(), f[4].GetUInt64() };
+            bool const token = f[5].GetUInt8() == 2;
+            if (!token && WorldDatabase.PQuery(
+                "SELECT 1 FROM blackmarket_auction WHERE auction_id={} AND auction_status='active'", r.auction))
+                continue;
+
+            char const* reason = token ? (f[6].GetUInt64() > 1 ? "Duplicate token link" : "Missing token")
+                                       : "Closed or missing auction with unsettled bid";
+            Record(r, "RECOVERY", "REVIEW", reason);
+            TC_LOG_ERROR("custom", "[BM] Review only: realm={} auction={} account={} token={} amount={} reason={}",
+                RefundRealmId(), r.auction, r.account, r.token, r.amount, reason);
+        } while (rows->NextRow());
+    }
+}
+
+// Verify the exact mail before publishing it to the online player's mail cache.
+static bool CommitBlackMarketMail(CharacterDatabaseTransaction& trans, uint32 mailId, uint32 receiver)
+{
+    CharacterDatabase.DirectCommitTransaction(trans);
+    return bool(CharacterDatabase.PQuery("SELECT 1 FROM mail WHERE id={} AND receiver={}", mailId, receiver));
+}
+
+static void SendRefundNotice(BlackMarketRP::Refund const& r, uint32 before, uint32 after)
+{
+    if (!CharacterDatabase.PQuery("SELECT 1 FROM characters WHERE guid={} AND account={}", r.character, r.account))
+        return;
+
+    Player* player = FindBlackMarketMailReceiver(r.character);
+    auto trans = CharacterDatabase.BeginTransaction();
+    std::string body = Trinity::StringFormat(
+        "암시장 경매 #{} 입찰금 {} RP가 계정에 자동 환급되었습니다.\n환급 전 {} RP / 환급 후 {} RP",
+        r.auction, r.amount, before, after);
+    bool delivered = false;
+    MailDraft("[암시장] 입찰금 자동 환급", body).SendMailTo(trans,
+        MailReceiver(player, r.character), MailSender(MAIL_CREATURE, BLACKMARKET_NPC_ENTRY),
+        MAIL_CHECK_MASK_COPIED, 0, [&](uint32 mailId)
+        {
+            delivered = CommitBlackMarketMail(trans, mailId, r.character);
+            return delivered;
+        });
+    if (!delivered)
+        TC_LOG_ERROR("custom", "[BM] Refund paid, notice mail not confirmed: auction={} account={}", r.auction, r.account);
+    if (player)
+    {
+        if (delivered)
+            player->SendNewMail();
+        player->GetSession()->SendNotification("[암시장] %u RP 자동 환급 (잔액 %u → %u RP)", r.amount, before, after);
+    }
+}
+
+static bool DeliverBlackMarketWinner(uint32 auction, uint32 entry, uint32 guid, uint32 account, uint64 amount)
+{
+    using namespace BlackMarketRP;
+    // The award receipt is written in the same transaction as the item and mail.
+    // It survives collection or expiry of the mail and prevents a second award.
+    if (CharacterDatabase.PQuery(
+        "SELECT 1 FROM appdata.blackmarket_award_log WHERE realm_id={} AND auction_id={} "
+        "AND account_id={} AND character_guid={}", RefundRealmId(), auction, account, guid))
+        return true;
+
+    ItemTemplate const* proto = sObjectMgr->GetItemTemplate(entry);
+    if (!proto)
+        return false;
+    Item* item = Item::CreateItem(entry, 1, nullptr);
+    if (!item)
+        return false;
+
+    Player* player = FindBlackMarketMailReceiver(guid);
+    uint64 itemGuid = item->GetGUID().GetCounter();
+    auto trans = CharacterDatabase.BeginTransaction();
+    item->SetBinding(false);
+    item->SaveToDB(trans);
+    bool delivered = false;
+    MailDraft(BuildBlackMarketAuctionMailSubject(entry, item->GetItemRandomPropertyId(),
+        BM_AUCTION_MAIL_WON, auction, item->GetCount()), BuildBlackMarketAuctionWonMailBody(amount))
+        .AddItem(item).SendMailTo(trans, MailReceiver(player, guid),
+            MailSender(MAIL_AUCTION, BM_AUCTION_MAIL_SENDER_ID), MAIL_CHECK_MASK_COPIED, 0,
+            [&](uint32 mailId)
+            {
+                trans->PAppend("INSERT INTO appdata.blackmarket_award_log "
+                    "(realm_id,auction_id,account_id,character_guid,item_guid,mail_id,created_at) "
+                    "VALUES ({},{},{},{},{},{},UNIX_TIMESTAMP())", RefundRealmId(), auction, account, guid, itemGuid, mailId);
+                trans->PAppend("UPDATE {} SET status=1,updated_at=UNIX_TIMESTAMP() WHERE auction_id={} "
+                    "AND account_id={} AND character_guid={} AND bid_rp={} AND status=0",
+                    Bids(), auction, account, guid, amount);
+                CharacterDatabase.DirectCommitTransaction(trans);
+                delivered = bool(CharacterDatabase.PQuery(
+                    "SELECT 1 FROM appdata.blackmarket_award_log WHERE realm_id={} AND auction_id={} "
+                    "AND mail_id={} AND item_guid={}", RefundRealmId(), auction, mailId, itemGuid));
+                return delivered;
+            });
+    if (!delivered)
+        return false;
+    if (player)
+        player->SendNewMail();
+    std::string msg = Trinity::StringFormat("|cffABD473[암시장알림]|r [{}] {} RP 낙찰.", proto->Name1.c_str(), amount);
+    sWorld->SendServerMessage(SERVER_MSG_STRING, msg.c_str(), 0);
+    return true;
+}
+
+static bool SettleBlackMarketAuction(uint32 auction, uint32 entry, uint32 guid, uint64 amount)
+{
+    using namespace BlackMarketRP;
+    if (guid || amount)
+    {
+        if (!guid || !amount)
+            return false;
+
+        // A missing or transferred winner must never turn into a loser refund.
+        QueryResult winner = CharacterDatabase.PQuery(
+            "SELECT b.account_id,b.status,EXISTS(SELECT 1 FROM characters c WHERE c.guid=b.character_guid "
+            "AND c.account=b.account_id) FROM {} b WHERE b.auction_id={} AND b.character_guid={} "
+            "AND b.bid_rp={} AND b.status IN (0,1) LIMIT 2",
+            Bids(), auction, guid, amount);
+        if (!winner || winner->GetRowCount() != 1)
+            return false;
+        uint32 account = winner->Fetch()[0].GetUInt32();
+        if (!account)
+            return false;
+        // A deleted character cannot receive mail. Its recorded account is still
+        // excluded from refunds, and all other bidders can be paid immediately.
+        bool awarded = winner->Fetch()[1].GetUInt8() == 1
+            ? bool(CharacterDatabase.PQuery("SELECT 1 FROM appdata.blackmarket_award_log "
+                "WHERE realm_id={} AND auction_id={} AND account_id={} AND character_guid={}",
+                RefundRealmId(), auction, account, guid))
+            : winner->Fetch()[2].GetUInt32() && DeliverBlackMarketWinner(auction, entry, guid, account, amount);
+
+        QueryResult losers = CharacterDatabase.PQuery(
+            "SELECT account_id,character_guid,bid_rp FROM {} WHERE auction_id={} AND account_id<>{} "
+            "AND status=0 AND bid_rp>0 AND token_item_guid=0", Bids(), auction, account);
+        if (losers)
+        {
+            do
+            {
+                Field* f = losers->Fetch();
+                Refund r{ auction, f[0].GetUInt32(), f[1].GetUInt32(), f[2].GetUInt32(), 0 };
+                uint32 before = 0, after = 0;
+                if (Credit(r, "DIRECT", before, after))
+                    SendRefundNotice(r, before, after);
+            } while (losers->NextRow());
+        }
+        if (!awarded)
+            return false;
+    }
+
+    // Expired auctions cannot accept bids. Keep them retryable until every
+    // positive bid is settled, including after process or database restarts.
+    QueryResult pending = CharacterDatabase.PQuery(
+        "SELECT COUNT(*) FROM {} WHERE auction_id={} AND bid_rp>0 AND status=0", Bids(), auction);
+    if (!pending || pending->Fetch()[0].GetUInt64())
+        return false;
+
+    std::string finish = Trinity::StringFormat(
+        "UPDATE blackmarket_auction SET auction_status='completed' WHERE auction_id={} "
+        "AND auction_status='active' AND end_time<=UNIX_TIMESTAMP() "
+        "AND IFNULL(bidder_guid,0)={} AND current_bid={}", auction, guid, amount);
+    return WorldDatabase.DirectExecuteAndCheckAffectedRows(finish.c_str(), 1);
+}
+
 class BlackMarketAuctionScheduler : public WorldScript
 {
 public:
@@ -947,260 +930,31 @@ public:
     {
         static time_t nextCheck = 0;
         time_t now = GameTime::GetGameTime();
-
-        if (now < nextCheck)
+        if (!s_BlackMarketReady || now < nextCheck)
             return;
-
         nextCheck = now + 5;
 
-        QueryResult result = WorldDatabase.Query(
-            "SELECT auction_id, item_id, current_bid, bidder_guid, end_time "
-            "FROM blackmarket_auction "
-            "WHERE auction_status='active' AND end_time <= UNIX_TIMESTAMP()"
-        );
-
-        if (!result)
+        QueryResult rows = WorldDatabase.Query(
+            "SELECT auction_id,item_id,current_bid,bidder_guid FROM blackmarket_auction "
+            "WHERE auction_status='active' AND end_time<=UNIX_TIMESTAMP()");
+        if (!rows)
             return;
-
         do
         {
-            Field* f           = result->Fetch();
-            uint32 auctionId   = f[0].GetUInt32();
-            uint32 itemId      = f[1].GetUInt32();
-            uint64 bidAmountRP = f[2].GetUInt64();
-            uint32 bidderLow   = f[3].GetUInt32();
-            (void)f[4];
-
+            Field* f = rows->Fetch();
+            uint32 auction = f[0].GetUInt32();
+            if (!SettleBlackMarketAuction(auction, f[1].GetUInt32(), f[3].GetUInt32(), f[2].GetUInt64()))
             {
-                std::string sqlDone = Trinity::StringFormat(
-                    "UPDATE blackmarket_auction "
-                    "SET auction_status='completed' "
-                    "WHERE auction_id={} AND auction_status='active' AND end_time <= UNIX_TIMESTAMP()",
-                    auctionId
-                );
-
-                WorldDatabase.DirectExecute(sqlDone.c_str());
+                if (_warnings.insert(auction).second)
+                    TC_LOG_ERROR("custom", "[BM] Settlement incomplete, will retry: realm={} auction={}", BlackMarketRP::RefundRealmId(), auction);
             }
-
-            {
-                std::string qDone = Trinity::StringFormat(
-                    "SELECT auction_id "
-                    "FROM blackmarket_auction "
-                    "WHERE auction_id={} AND auction_status='completed' "
-                    "LIMIT 1",
-                    auctionId
-                );
-
-                if (!WorldDatabase.Query(qDone.c_str()))
-                {
-                    TC_LOG_ERROR(
-                        "custom",
-                        "[BM] 경매 완료 상태 변경 확인 실패로 낙찰 처리 중단: auctionId={}",
-                        auctionId
-                    );
-                    continue;
-                }
-            }
-
-            if (bidderLow == 0 || bidAmountRP == 0)
-                continue;
-
-            ObjectGuid bidderGuid = ObjectGuid::Create<HighGuid::Player>(bidderLow);
-
-            uint32 accountIdWinner = 0;
-            {
-                std::string qAcc = Trinity::StringFormat(
-                    "SELECT account FROM characters WHERE guid={}",
-                    bidderGuid.GetCounter()
-                );
-
-                if (QueryResult q = CharacterDatabase.Query(qAcc.c_str()))
-                    accountIdWinner = q->Fetch()[0].GetUInt32();
-            }
-
-            bool winnerDelivered = false;
-            if (accountIdWinner != 0)
-			{
-				Player* bidder = FindBlackMarketMailReceiver(bidderLow);
-				CharacterDatabaseTransaction trans = CharacterDatabase.BeginTransaction();
-
-				if (Item* item = Item::CreateItem(itemId, 1, nullptr))
-				{
-					if (const ItemTemplate* proto = item->GetTemplate())
-					{
-						item->SetBinding(false);
-						item->SaveToDB(trans);
-
-						MailDraft(
-							BuildBlackMarketAuctionMailSubject(
-								item->GetEntry(),
-								item->GetItemRandomPropertyId(),
-								BM_AUCTION_MAIL_WON,
-								auctionId,
-								item->GetCount()
-							),
-							BuildBlackMarketAuctionWonMailBody(bidAmountRP)
-						)
-							.AddItem(item)
-							.SendMailTo(
-								trans,
-								MailReceiver(bidder, bidderGuid.GetCounter()),
-								MailSender(MAIL_AUCTION, BM_AUCTION_MAIL_SENDER_ID),
-								MAIL_CHECK_MASK_COPIED
-							);
-
-						CharacterDatabase.CommitTransaction(trans);
-						winnerDelivered = true;
-
-						if (bidder)
-							bidder->SendNewMail();
-
-						std::string msg = Trinity::StringFormat(
-							"|cffABD473[암시장알림]|r [{}] {} RP 낙찰.",
-							proto->Name1.c_str(),
-							bidAmountRP
-						);
-
-						sWorld->SendServerMessage(SERVER_MSG_STRING, msg.c_str(), 0);
-					}
-				}
-			}
             else
-            {
-                TC_LOG_ERROR(
-                    "custom",
-                    "[BM] 낙찰 캐릭터 계정 조회 실패: auctionId={}, bidderGuid={}",
-                    auctionId,
-                    bidderLow
-                );
-            }
-
-            {
-                if (accountIdWinner != 0 && winnerDelivered)
-                {
-                    std::string updWin = Trinity::StringFormat(
-                        "UPDATE appdata.blackmarket_rp_bids "
-                        "SET status=1, updated_at={} "
-                        "WHERE auction_id={} AND account_id={} AND status=0",
-                        uint32(now),
-                        auctionId,
-                        accountIdWinner
-                    );
-
-                    CharacterDatabase.Execute(updWin.c_str());
-                }
-
-                std::string qLosers = Trinity::StringFormat(
-                    "SELECT account_id, character_guid, bid_rp "
-                    "FROM appdata.blackmarket_rp_bids "
-                    "WHERE auction_id={} "
-                    "AND account_id<>{} "
-                    "AND status=0",
-                    auctionId,
-                    accountIdWinner == 0 ? 0 : accountIdWinner
-                );
-
-                if (QueryResult rLoser = CharacterDatabase.Query(qLosers.c_str()))
-                {
-                    do
-                    {
-                        Field* fl       = rLoser->Fetch();
-                        uint32 accId    = fl[0].GetUInt32();
-                        uint32 chGuidLo = fl[1].GetUInt32();
-                        uint32 bidRP    = fl[2].GetUInt32();
-
-                        if (bidRP == 0)
-                            continue;
-
-                        uint64 tokenItemGuidCounter = 0;
-
-                        {
-                            CharacterDatabaseTransaction trans = CharacterDatabase.BeginTransaction();
-
-                            if (Item* token = Item::CreateItem(BM_RP_REFUND_ITEM_ENTRY, 1, nullptr))
-                            {
-                                Player* receiver = FindBlackMarketMailReceiver(chGuidLo);
-
-                                token->SaveToDB(trans);
-                                tokenItemGuidCounter = token->GetGUID().GetCounter();
-
-                                MailDraft(
-                                    BuildBlackMarketAuctionMailSubject(
-                                        token->GetEntry(),
-                                        token->GetItemRandomPropertyId(),
-                                        BM_AUCTION_MAIL_OUTBIDDED,
-                                        auctionId,
-                                        token->GetCount()
-                                    ),
-                                    ""
-                                )
-                                    .AddItem(token)
-                                    .SendMailTo(
-                                        trans,
-                                        MailReceiver(receiver, chGuidLo),
-                                        MailSender(MAIL_AUCTION, BM_AUCTION_MAIL_SENDER_ID),
-                                        MAIL_CHECK_MASK_COPIED
-                                    );
-
-                                CharacterDatabase.CommitTransaction(trans);
-
-                                if (receiver)
-                                    receiver->SendNewMail();
-                            }
-                        }
-
-                        if (tokenItemGuidCounter != 0)
-                        {
-                            std::string updLoser = Trinity::StringFormat(
-                                "UPDATE appdata.blackmarket_rp_bids "
-                                "SET status=2, token_item_guid={}, updated_at={} "
-                                "WHERE auction_id={} AND account_id={} AND status=0",
-                                static_cast<uint64_t>(tokenItemGuidCounter),
-                                uint32(now),
-                                auctionId,
-                                accId
-                            );
-
-                            CharacterDatabase.Execute(updLoser.c_str());
-                        }
-                        else
-                        {
-                            std::string directRefund = Trinity::StringFormat(
-                                "UPDATE appdata.account_data "
-                                "SET reg_point = reg_point + {} "
-                                "WHERE id={}",
-                                bidRP,
-                                accId
-                            );
-
-                            CharacterDatabase.Execute(directRefund.c_str());
-
-                            std::string updRefunded = Trinity::StringFormat(
-                                "UPDATE appdata.blackmarket_rp_bids "
-                                "SET status=3, token_item_guid=0, updated_at={} "
-                                "WHERE auction_id={} AND account_id={} AND status=0",
-                                uint32(now),
-                                auctionId,
-                                accId
-                            );
-
-                            CharacterDatabase.Execute(updRefunded.c_str());
-
-                            TC_LOG_ERROR(
-                                "custom",
-                                "[BM] RP 환급 토큰 생성 실패로 직접 환급 처리: auctionId={}, accountId={}, bidRP={}",
-                                auctionId,
-                                accId,
-                                bidRP
-                            );
-                        }
-
-                    } while (rLoser->NextRow());
-                }
-            }
-
-        } while (result->NextRow());
+                _warnings.erase(auction);
+        } while (rows->NextRow());
     }
+
+private:
+    std::unordered_set<uint32> _warnings;
 };
 
 // ============================================================================
@@ -1343,13 +1097,43 @@ public:
 
         SetBlackMarketActiveUntil(0);
 
+        // Initialization is idempotent. Do not expose new auctions if the DB
+        // cannot guarantee atomic RP updates or unique bids per account.
+        s_BlackMarketReady = false;
+        std::string bids = BlackMarketRP::Bids();
+        if (BlackMarketRP::Ready())
+        {
+            QueryResult schema = WorldDatabase.PQuery(
+                "SELECT COUNT(*) FROM information_schema.tables WHERE engine='InnoDB' AND "
+                "((table_schema=DATABASE() AND table_name='blackmarket_auction') OR "
+                "(table_schema='appdata' AND table_name IN ('account_data','{}')))", bids.substr(8));
+            QueryResult uniqueKey = WorldDatabase.PQuery(
+                "SELECT index_name FROM information_schema.statistics WHERE table_schema='appdata' "
+                "AND table_name='{}' AND non_unique=0 GROUP BY index_name "
+                "HAVING COUNT(*)=2 AND SUM(column_name IN ('auction_id','account_id'))=2 LIMIT 1", bids.substr(8));
+            QueryResult mailTables = CharacterDatabase.Query(
+                "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema=DATABASE() "
+                "AND table_name IN ('mail','mail_items','item_instance') AND engine='InnoDB'");
+            s_BlackMarketReady = schema && schema->Fetch()[0].GetUInt64() == 3 && uniqueKey &&
+                mailTables && mailTables->Fetch()[0].GetUInt64() == 3;
+            if (s_BlackMarketReady)
+                AuditBlackMarketBids();
+        }
+        if (!s_BlackMarketReady)
+        {
+            TC_LOG_ERROR("custom", "[BM] Disabled: check RealmID, InnoDB, appdata grants and unique (auction_id,account_id) key");
+            return;
+        }
+
         if (IsRealm2())
         {
-            WorldDatabase.DirectExecute(
-                "UPDATE blackmarket_auction "
-                "SET auction_status='completed' "
-                "WHERE auction_status='active'"
-            );
+            // Do not close outstanding test auctions without settling their bids.
+            if (RestoreActiveBlackMarket(now))
+            {
+                m_spawnTime = 0;
+                m_spawned = true;
+                return;
+            }
 
             m_spawnTime   = now + BM_TEST_DELAY_SEC;
             m_warningSent = true;
@@ -1621,105 +1405,37 @@ private:
 class item_blackmarket_rp_refund : public ItemScript
 {
 public:
-    item_blackmarket_rp_refund() : ItemScript("item_blackmarket_rp_refund") {}
+    item_blackmarket_rp_refund() : ItemScript("item_blackmarket_rp_refund") { }
 
     bool OnUse(Player* player, Item* item, SpellCastTargets const&) override
     {
+        using namespace BlackMarketRP;
         if (!player || !item)
-            return false;
+            return true;
 
-        uint32 accountId = player->GetSession()->GetAccountId();
-        uint64 itemGuid = item->GetGUID().GetCounter();
-
-        std::string q = Trinity::StringFormat(
-            "SELECT auction_id, account_id, bid_rp, status "
-            "FROM appdata.blackmarket_rp_bids "
-            "WHERE token_item_guid={} LIMIT 1",
-            static_cast<uint64_t>(itemGuid)
-        );
-
-        uint32 auctionId = 0;
-        uint32 logAccId  = 0;
-        uint32 bidRP     = 0;
-        uint8  status    = 0;
-
-        if (QueryResult r = CharacterDatabase.Query(q.c_str()))
+        // Consume the use request even on failure. Returning false would let
+        // the normal item spell consume a token that was never credited.
+        player->SendEquipError(EQUIP_ERR_OK);
+        uint32 account = player->GetSession()->GetAccountId();
+        uint64 token = item->GetGUID().GetCounter();
+        Refund r{};
+        if (item->GetEntry() != TokenEntry || item->GetCount() != 1 ||
+            item->GetOwnerGUID() != player->GetGUID() || !FindToken(token, account, r))
         {
-            Field* f = r->Fetch();
-            auctionId = f[0].GetUInt32();
-            logAccId  = f[1].GetUInt32();
-            bidRP     = f[2].GetUInt32();
-            status    = f[3].GetUInt8();
-        }
-        else
-        {
-            player->GetSession()->SendNotification("이 토큰과 연결된 RP 입찰 기록을 찾을 수 없습니다.");
-            return false;
+            player->GetSession()->SendNotification("이 계정에서 환급 가능한 토큰 기록을 확인할 수 없습니다.");
+            TC_LOG_WARN("custom", "[BM] Token rejected: realm={} account={} token={}", RefundRealmId(), account, token);
+            return true;
         }
 
-        if (logAccId != accountId)
+        uint32 before = 0, after = 0;
+        if (!Credit(r, "TOKEN", before, after))
         {
-            player->GetSession()->SendNotification("이 토큰은 다른 계정의 RP 입찰과 연결되어 있습니다.");
-            return false;
-        }
-
-        if (status != 2)
-        {
-            player->GetSession()->SendNotification("이미 환급되었거나 사용할 수 없는 토큰입니다.");
-            return false;
-        }
-
-        if (bidRP == 0)
-        {
-            player->GetSession()->SendNotification("환급할 RP가 없습니다.");
-            return false;
-        }
-
-        {
-            uint32 nowTs = uint32(GameTime::GetGameTime());
-
-            std::string updLog = Trinity::StringFormat(
-                "UPDATE appdata.blackmarket_rp_bids "
-                "SET status=3, updated_at={} "
-                "WHERE auction_id={} AND account_id={} AND token_item_guid={} AND status=2",
-                nowTs,
-                auctionId,
-                accountId,
-                static_cast<uint64_t>(itemGuid)
-            );
-
-            CharacterDatabase.Execute(updLog.c_str());
-
-            std::string checkLog = Trinity::StringFormat(
-                "SELECT status "
-                "FROM appdata.blackmarket_rp_bids "
-                "WHERE auction_id={} AND account_id={} AND token_item_guid={} AND status=3 "
-                "LIMIT 1",
-                auctionId,
-                accountId,
-                static_cast<uint64_t>(itemGuid)
-            );
-
-            if (!CharacterDatabase.Query(checkLog.c_str()))
-            {
-                player->GetSession()->SendNotification("환급 토큰 처리에 실패했습니다. 다시 시도해주세요.");
-                return false;
-            }
-        }
-
-        {
-            std::string updRP = Trinity::StringFormat(
-                "UPDATE appdata.account_data SET reg_point = reg_point + {} WHERE id={}",
-                bidRP,
-                accountId
-            );
-
-            CharacterDatabase.Execute(updRP.c_str());
+            player->GetSession()->SendNotification("환급을 확인하지 못해 토큰을 보존했습니다. 관리자에게 문의해주세요.");
+            return true;
         }
 
         player->DestroyItem(item->GetBagSlot(), item->GetSlot(), true);
-        player->GetSession()->SendNotification("입찰에 사용된 RP가 환급되었습니다.");
-
+        player->GetSession()->SendNotification("[암시장] %u RP 환급 완료 (잔액 %u → %u RP)", r.amount, before, after);
         return true;
     }
 };
