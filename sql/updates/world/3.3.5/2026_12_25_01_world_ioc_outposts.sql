@@ -1,4 +1,5 @@
--- World DB. Apply once before restarting worldserver. Plain INSERT protects occupied IDs.
+-- Run after 2026_12_25_00_world_isle_regroup_npcs.sql.
+-- Preserve rows already installed manually from the original custom SQL.
 SET NAMES utf8mb4;
 START TRANSACTION;
 INSERT INTO creature_template
@@ -23,7 +24,8 @@ VALUES
 (9246321, 11686, '채석장 작전 완료', 1, 1, 0, 35, 1, 7, 0, 1, 1, 1, 0),
 (9246322, 11686, '부두 작전 완료', 1, 1, 0, 35, 1, 7, 0, 1, 1, 1, 0),
 (9246323, 11686, '격납고 작전 완료', 1, 1, 0, 35, 1, 7, 0, 1, 1, 1, 0),
-(9246324, 11686, '작업장 작전 완료', 1, 1, 0, 35, 1, 7, 0, 1, 1, 1, 0);
+(9246324, 11686, '작업장 작전 완료', 1, 1, 0, 35, 1, 7, 0, 1, 1, 1, 0)
+ON DUPLICATE KEY UPDATE entry = entry;
 
 INSERT INTO quest_template
 (ID, QuestLevel, MinLevel, Flags, LogTitle, LogDescription, QuestDescription, RequiredNpcOrGo1, RequiredNpcOrGoCount1, ObjectiveText1)
@@ -32,10 +34,12 @@ VALUES
 (62841, 80, 71, 4160, '정복의 섬 - 채석장', '채석장 점령 또는 습격 방어', '아군 거점이라면 수비대를 지키며 습격병을 모두 처치하세요. 그 외에는 수비대를 처치하고 깃발을 점령하세요. 작전이 끝나는 순간 깃발 반경 80미터 안에 살아 있어야 합니다.', 9246321, 1, '채석장 점령 또는 방어'),
 (62842, 80, 71, 4160, '정복의 섬 - 부두', '부두 점령 또는 습격 방어', '아군 거점이라면 수비대를 지키며 습격병을 모두 처치하세요. 그 외에는 수비대를 처치하고 깃발을 점령하세요. 작전이 끝나는 순간 깃발 반경 80미터 안에 살아 있어야 합니다.', 9246322, 1, '부두 점령 또는 방어'),
 (62843, 80, 71, 4160, '정복의 섬 - 격납고', '격납고 점령 또는 습격 방어', '아군 거점이라면 수비대를 지키며 습격병을 모두 처치하세요. 그 외에는 수비대를 처치하고 깃발을 점령하세요. 작전이 끝나는 순간 깃발 반경 80미터 안에 살아 있어야 합니다.', 9246323, 1, '격납고 점령 또는 방어'),
-(62844, 80, 71, 4160, '정복의 섬 - 작업장', '작업장 점령 또는 습격 방어', '아군 거점이라면 수비대를 지키며 습격병을 모두 처치하세요. 그 외에는 수비대를 처치하고 깃발을 점령하세요. 작전이 끝나는 순간 깃발 반경 80미터 안에 살아 있어야 합니다.', 9246324, 1, '작업장 점령 또는 방어');
+(62844, 80, 71, 4160, '정복의 섬 - 작업장', '작업장 점령 또는 습격 방어', '아군 거점이라면 수비대를 지키며 습격병을 모두 처치하세요. 그 외에는 수비대를 처치하고 깃발을 점령하세요. 작전이 끝나는 순간 깃발 반경 80미터 안에 살아 있어야 합니다.', 9246324, 1, '작업장 점령 또는 방어')
+ON DUPLICATE KEY UPDATE ID = ID;
 
 INSERT INTO quest_template_addon (ID, SpecialFlags) VALUES
-(62840, 1), (62841, 1), (62842, 1), (62843, 1), (62844, 1);
+(62840, 1), (62841, 1), (62842, 1), (62843, 1), (62844, 1)
+ON DUPLICATE KEY UPDATE ID = ID;
 
 UPDATE creature_template SET npcflag = npcflag | 2 WHERE entry IN (9246280, 9246288);
 INSERT INTO creature_queststarter (id, quest) VALUES
@@ -48,7 +52,8 @@ INSERT INTO creature_queststarter (id, quest) VALUES
 (9246288, 62841),
 (9246288, 62842),
 (9246288, 62843),
-(9246288, 62844);
+(9246288, 62844)
+ON DUPLICATE KEY UPDATE id = id;
 INSERT INTO creature_questender (id, quest) VALUES
 (9246280, 62840),
 (9246280, 62841),
@@ -59,5 +64,6 @@ INSERT INTO creature_questender (id, quest) VALUES
 (9246288, 62841),
 (9246288, 62842),
 (9246288, 62843),
-(9246288, 62844);
+(9246288, 62844)
+ON DUPLICATE KEY UPDATE id = id;
 COMMIT;
