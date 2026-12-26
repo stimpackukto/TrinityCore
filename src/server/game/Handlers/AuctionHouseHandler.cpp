@@ -532,13 +532,13 @@ void WorldSession::HandleAuctionPlaceBid(WorldPacket& recvData)
         return;
     }
 
-	if (!HasEnoughRP(accountId, price))
-	{
-		SendAuctionCommandResult(auction, AUCTION_PLACE_BID, ERR_AUCTION_NOT_ENOUGHT_MONEY);
-		return;
-	}
-
-	SubtractRP(accountId, price);
+    uint32 const finalPrice = auction->buyout && price >= auction->buyout ? auction->buyout : price;
+    uint32 const held = auction->bidder == player->GetGUID().GetCounter() ? auction->bid : 0;
+    if (finalPrice <= held || !SubtractRP(accountId, finalPrice - held))
+    {
+        SendAuctionCommandResult(auction, AUCTION_PLACE_BID, ERR_AUCTION_NOT_ENOUGHT_MONEY);
+        return;
+    }
 
     CharacterDatabaseTransaction trans = CharacterDatabase.BeginTransaction();
 

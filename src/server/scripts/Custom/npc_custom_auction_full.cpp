@@ -495,7 +495,11 @@ public:
                 return;
             }
 
-            SubtractRP(accountId, depositRP);
+            if (!SubtractRP(accountId, depositRP))
+            {
+                ChatHandler(player->GetSession()).SendSysMessage("보증금 RP 차감 실패");
+                return;
+            }
 
             uint32 bid = bidRP;
             uint32 buyout = 0;

@@ -31,7 +31,7 @@
 #include "QueryResult.h"
 #include "SQLOperation.h"
 #include "Transaction.h"
-#include "MySQLWorkaround.h"
+#include "MySQLHacks.h"
 #include <mysqld_error.h>
 #ifdef TRINITY_DEBUG
 #include <sstream>
@@ -514,6 +514,36 @@ void DatabaseWorkerPool<T>::DirectExecute(char const* sql)
     T* connection = GetFreeConnection();
     connection->Execute(sql);
     connection->Unlock();
+}
+
+template <class T>
+bool DatabaseWorkerPool<T>::CommitSingleRowUpdates(std::vector<std::string> const& statements)
+{
+    if (statements.empty())
+        return false;
+
+    T* connection = GetFreeConnection();
+    auto* db = connection->m_Mysql;
+    // Execute() can reconnect and replay a statement outside its transaction.
+    bool ok = db && !mysql_query(db, "START TRANSACTION");
+    for (std::string const& sql : statements)
+    {
+        if (!ok)
+            break;
+        ok = !mysql_query(db, sql.c_str()) && mysql_affected_rows(db) == 1 && !mysql_warning_count(db);
+    }
+    if (ok)
+        ok = !mysql_commit(db);
+    if (!ok && db)
+    {
+        uint32 const error = mysql_errno(db);
+        if (error)
+            TC_LOG_ERROR("sql.sql", "Checked transaction failed [{}]: {}", error, mysql_error(db));
+        if (mysql_rollback(db))
+            connection->_HandleMySQLErrno(mysql_errno(db));
+    }
+    connection->Unlock();
+    return ok;
 }
 
 template <class T>

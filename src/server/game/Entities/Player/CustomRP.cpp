@@ -45,30 +45,14 @@ bool HasEnoughRP(uint32 accountId, uint32 amount)
  * ===================================================== */
 bool SubtractRP(uint32 accountId, uint32 amount)
 {
-    // 🔥 조건부 차감 (동시성 안전)
-    CharacterDatabase.PExecute(
-        "UPDATE appdata.account_data "
-        "SET reg_point = reg_point - {} "
-        "WHERE id = {} AND reg_point >= {}",
-        amount, accountId, amount
-    );
-
-    // 🔥 실제 차감 여부 확인
-    QueryResult result = CharacterDatabase.PQuery(
-        "SELECT reg_point FROM appdata.account_data WHERE id = {}",
-        accountId
-    );
-
-    if (!result)
+    if (!accountId)
         return false;
+    if (!amount)
+        return true;
 
-    // 👉 이전 값보다 줄었는지 확인해야 하지만
-    // 간단히 amount 이상 있었는지만 재확인
-    // (조건부 UPDATE 때문에 안전)
-    (void)result->Fetch();
-
-    // 👉 여기서는 단순 성공 처리
-    return true;
+    return CharacterDatabase.CommitSingleRowUpdates({ Trinity::StringFormat(
+        "UPDATE appdata.account_data SET reg_point = reg_point - {} WHERE id = {} AND reg_point >= {}",
+        amount, accountId, amount) });
 }
 
 /* =====================================================
@@ -303,24 +287,24 @@ namespace
 
 void SendFcmCategory(uint32 categoryId, std::string const& /*categoryCode*/, std::string const& title, std::string const& body, uint32 targetAccountId)
 {
-    std::string url = "https://stimpack.pe.kr/api/community/fcm/send_category.php";
+    char const* secret = std::getenv("STIMPACK_FCM_SECRET");
+    if (!secret || !*secret)
+    {
+        TC_LOG_ERROR("custom", "FCM disabled: STIMPACK_FCM_SECRET is missing");
+        return;
+    }
 
+    // curl 8.3+ expands the environment variable internally, outside argv and the URL.
     std::string command = Trinity::StringFormat(
-        "( nohup curl -sS --connect-timeout 2 --max-time 8 "
-        "-G {} "
-        "--data-urlencode {} "
-        "--data-urlencode {} "
-        "--data-urlencode {} "
-        "--data-urlencode {} "
-        "--data-urlencode {} "
-        "{} > /dev/null 2>&1 & )",
-        ShellEscape(url),
-        ShellEscape("secret=test1234"),
+        "( nohup curl -q -fsS --connect-timeout 2 --max-time 8 "
+        "--variable '%STIMPACK_FCM_SECRET' --expand-header 'X-FCM-Secret: {{{{STIMPACK_FCM_SECRET}}}}' "
+        "-G https://stimpack.pe.kr/api/community/fcm/send_category.php "
+        "--data-urlencode {} --data-urlencode {} --data-urlencode {} --data-urlencode {} "
+        "--data-urlencode type=category_notice > /dev/null 2>&1 & )",
         ShellEscape("account_id=" + std::to_string(targetAccountId)),
         ShellEscape("category=" + std::to_string(categoryId)),
         ShellEscape("title=" + title),
-        ShellEscape("body=" + body),
-        ShellEscape("type=category_notice")
+        ShellEscape("body=" + body)
     );
 
     std::system(command.c_str());

@@ -93,6 +93,9 @@ class DatabaseWorkerPool
         //! This method should only be used for queries that are only executed once, e.g during startup.
         void DirectExecute(char const* sql);
 
+        // Each DML statement must change exactly one row. Never replay a payment on reconnect.
+        bool CommitSingleRowUpdates(std::vector<std::string> const& statements);
+
         //! Execute a conditional write synchronously and verify the affected row count.
         bool DirectExecuteAndCheckAffectedRows(char const* sql, uint64 expectedRows);
 

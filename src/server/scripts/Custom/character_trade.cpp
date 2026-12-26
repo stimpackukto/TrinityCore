@@ -8,7 +8,7 @@
  * - 전승룬 AddOn 메뉴에서 판매 / 구매 진입
  * - 판매: 현재 계정 캐릭터 목록, 현재 접속 캐릭터 등록 차단
  * - 판매 등록 시 character_trade_listing 기록 + World::BanCharacter 잠금
- * - 판매 취소 시 status = 2 처리 + World::RemoveBanCharacter 잠금 해제
+ * - 판매 취소 시 status = 2 처리 + 거래 전용 잠금 해제
  * - 구매: 활성 판매 캐릭터 목록 및 캐릭터/가방/은행/업적/소환수/평판/숙련/화폐 상세보기
  * - 소환수 탭: 배운 친구 소환수 + 탈것 표시 및 3D 모델 정보 전송
  * - 판매 등록/구매 결제는 Point만 사용
@@ -16,7 +16,7 @@
  * - appdata.character_archive_log 등록 캐릭터는 판매/구매 불가
  * - 구매 목록은 양 진영 모두 표시, 현재 접속 캐릭터와 같은 진영만 구매 가능
  * - 구매 완료 시 characters.account 소유권 이전, 거래 잠금 해제
- * - 구매 완료 시 World::RemoveBanCharacter로 거래 잠금 해제
+ * - 구매 완료 시 거래 전용 잠금만 해제
  *
  * POINT / RPOINT
  * - LoginDatabase: appdata.account_data.point
@@ -24,6 +24,7 @@
  */
 
 #include "ScriptMgr.h"
+#include "CharacterCache.h"
 #include "SpellInfo.h"
 #include "SpellMgr.h"
 #include "DatabaseEnv.h"
@@ -304,23 +305,27 @@ namespace
         return price >= fee ? price - fee : 0;
     }
 
-    static void CreditCharacterTradeCurrency(uint32 accountId, uint8 /*currencyType*/, uint64 amount)
+    // All writes use the characters connection, including cross-schema Point updates.
+    static bool TradeTablesReady()
     {
-        LoginDatabase.DirectPExecute(
-            "UPDATE appdata.account_data SET point = point + {} WHERE id = {}",
-            amount,
-            accountId);
+        QueryResult tables = CharacterDatabase.Query(
+            "SELECT COUNT(*) FROM information_schema.tables WHERE engine='InnoDB' AND "
+            "((table_schema=DATABASE() AND table_name IN "
+            "('character_trade_listing','characters','character_banned','character_trade_log')) "
+            "OR (table_schema='appdata' AND table_name='account_data'))");
+        return tables && tables->Fetch()[0].GetUInt64() == 5;
     }
 
-    static void DebitCharacterTradeCurrency(uint32 accountId, uint8 /*currencyType*/, uint64 amount)
+    static std::string TradeDebit(uint32 account, uint64 amount)
     {
-        LoginDatabase.DirectPExecute(
-            "UPDATE appdata.account_data "
-            "SET point = point - {} "
-            "WHERE id = {} AND point >= {}",
-            amount,
-            accountId,
-            amount);
+        return Trinity::StringFormat("UPDATE appdata.account_data SET point=point-{} WHERE id={} AND point>={}",
+            amount, account, amount);
+    }
+
+    static std::string TradeUnlock(uint32 guid)
+    {
+        return Trinity::StringFormat(
+            "UPDATE character_banned SET active=0 WHERE guid={} AND active=1 AND bannedby='CharacterTrade'", guid);
     }
 
     static void SendCharacterTradeBalance(Player* player)
@@ -669,131 +674,24 @@ namespace
             return;
         }
 
-        // 먼저 status = 4로 예약하여 구매(status = 0 대상)를 차단한다.
-        CharacterDatabase.DirectPExecute(
-            "UPDATE character_trade_listing "
-            "SET status = 4 "
-            "WHERE id = {} AND guid = {} AND seller_account = {} AND status = 0",
-            listingId,
-            guid,
-            sellerAccount);
-
-        QueryResult reserveCheck = CharacterDatabase.PQuery(
-            "SELECT 1 "
-            "FROM character_trade_listing "
-            "WHERE id = {} AND guid = {} AND seller_account = {} AND status = 4 "
-            "LIMIT 1",
-            listingId,
-            guid,
-            sellerAccount);
-
-        if (!reserveCheck)
-        {
-            CharacterTradeProcessingListings.erase(listingId);
-            SendCharacterTradeError(player, "이미 구매 처리 중이거나 판매가 종료된 캐릭터입니다.");
-            SendCharacterTradeSellList(player);
-            return;
-        }
-
-        // 거래 밴 이외의 관리자 밴이 추가된 경우 임의로 언밴하지 않는다.
-        if (HasOtherActiveCharacterBan(guid))
-        {
-            CharacterDatabase.DirectPExecute(
-                "UPDATE character_trade_listing SET status = 0 WHERE id = {} AND status = 4",
-                listingId);
-            CharacterTradeProcessingListings.erase(listingId);
-            SendCharacterTradeError(player, "거래 외 제재가 적용된 캐릭터는 판매 취소로 잠금을 해제할 수 없습니다.");
-            return;
-        }
-
-        // status = 4 예약 이후 Point가 변했을 수도 있으므로
-        // 실제 차감 직전에 다시 확인한다.
-        cancelPoint = 0;
-        cancelRPoint = 0;
-        if (!GetCharacterTradeBalances(sellerAccount, cancelPoint, cancelRPoint)
-            || cancelPoint < CHARACTER_TRADE_CANCEL_FEE)
-        {
-            CharacterDatabase.DirectPExecute(
-                "UPDATE character_trade_listing SET status = 0 WHERE id = {} AND status = 4",
-                listingId);
-            CharacterTradeProcessingListings.erase(listingId);
-            SendCharacterTradeError(
-                player,
-                "판매 취소에는 5 Point가 필요합니다.");
-            SendCharacterTradeBalance(player);
-            SendCharacterTradeSellList(player);
-            return;
-        }
-
-        // 판매 등록은 무료지만 판매 취소 시 5 Point를 차감한다.
-        DebitCharacterTradeCurrency(
-            sellerAccount,
-            CHARACTER_TRADE_CURRENCY_POINT,
-            CHARACTER_TRADE_CANCEL_FEE);
-
-        bool cancelFeeCharged = true;
-
-        if (HasCharacterTradeBan(guid))
-        {
-            if (!RemoveCharacterTradeBan(characterName))
-            {
-                if (cancelFeeCharged)
-                {
-                    CreditCharacterTradeCurrency(
-                        sellerAccount,
-                        CHARACTER_TRADE_CURRENCY_POINT,
-                        CHARACTER_TRADE_CANCEL_FEE);
-                }
-
-                CharacterDatabase.DirectPExecute(
-                    "UPDATE character_trade_listing SET status = 0 WHERE id = {} AND status = 4",
-                    listingId);
-                CharacterTradeProcessingListings.erase(listingId);
-                SendCharacterTradeError(player, "캐릭터 거래 잠금 해제에 실패했습니다.");
-                SendCharacterTradeBalance(player);
-                return;
-            }
-        }
-
-        // status = 2 : 판매자에 의한 판매 취소
-        CharacterDatabase.DirectPExecute(
-            "UPDATE character_trade_listing "
-            "SET status = 2, buyer_account = 0, sold_at = NULL "
-            "WHERE id = {} AND status = 4",
-            listingId);
-
-        QueryResult cancelCheck = CharacterDatabase.PQuery(
-            "SELECT 1 "
-            "FROM character_trade_listing "
-            "WHERE id = {} AND guid = {} AND seller_account = {} AND status = 2 "
-            "LIMIT 1",
-            listingId,
-            guid,
-            sellerAccount);
-
-        if (!cancelCheck)
-        {
-            // DB 취소 기록 실패 시 거래 잠금과 취소 수수료를 원상복구한다.
-            CreateCharacterTradeBan(characterName);
-
-            if (cancelFeeCharged)
-            {
-                CreditCharacterTradeCurrency(
-                    sellerAccount,
-                    CHARACTER_TRADE_CURRENCY_POINT,
-                    CHARACTER_TRADE_CANCEL_FEE);
-            }
-
-            CharacterDatabase.DirectPExecute(
-                "UPDATE character_trade_listing SET status = 0 WHERE id = {} AND status = 4",
-                listingId);
-            CharacterTradeProcessingListings.erase(listingId);
-            SendCharacterTradeError(player, "판매 취소 정보를 저장하지 못해 기존 판매 상태로 복구했습니다.");
-            SendCharacterTradeBalance(player);
-            return;
-        }
-
+        bool const cancelled = !HasOtherActiveCharacterBan(guid) && TradeTablesReady() &&
+            CharacterDatabase.CommitSingleRowUpdates({
+                Trinity::StringFormat(
+                    "UPDATE character_trade_listing SET status=2,buyer_account=0,sold_at=NULL "
+                    "WHERE id={} AND guid={} AND seller_account={} AND status=0 "
+                    "AND EXISTS (SELECT 1 FROM characters WHERE guid={} AND account={} AND online=0)",
+                    listingId, guid, sellerAccount, guid, sellerAccount),
+                TradeDebit(sellerAccount, CHARACTER_TRADE_CANCEL_FEE),
+                TradeUnlock(guid)
+            });
         CharacterTradeProcessingListings.erase(listingId);
+        if (!cancelled)
+        {
+            SendCharacterTradeError(player, "판매 취소를 확인하지 못했습니다. 매물과 잔액을 확인해주세요.");
+            SendCharacterTradeBalance(player);
+            SendCharacterTradeSellList(player);
+            return;
+        }
 
         SendCharacterTradeAddonMessage(
             player,
@@ -1756,15 +1654,6 @@ namespace
         SendCharacterTradeAddonMessage(player, "DETAIL:END:" + std::to_string(guid));
     }
 
-    static void RestoreCharacterTradeListing(uint64 listingId)
-    {
-        CharacterDatabase.DirectPExecute(
-            "UPDATE character_trade_listing "
-            "SET status = 0, buyer_account = 0, sold_at = NULL "
-            "WHERE id = {} AND status = 3",
-            listingId);
-    }
-
     static void HandleCharacterTradeBuy(Player* player, uint64 listingId)
     {
         if (!player || !player->GetSession() || !listingId)
@@ -1803,7 +1692,6 @@ namespace
         uint32 guid = fields[0].GetUInt32();
         uint32 sellerAccount = fields[1].GetUInt32();
         uint64 price = fields[2].GetUInt64();
-        uint64 const tradeFee = GetCharacterTradeFee(price);
         uint64 const sellerPayout = GetCharacterTradeSellerPayout(price);
         uint8 currencyType = fields[3].GetUInt8();
         uint32 characterAccount = fields[4].GetUInt32();
@@ -1900,133 +1788,34 @@ namespace
             return;
         }
 
-        CharacterDatabase.DirectPExecute(
-            "UPDATE character_trade_listing "
-            "SET status = 3, buyer_account = {} "
-            "WHERE id = {} AND status = 0",
-            buyerAccount,
-            listingId);
-
-        QueryResult reserveCheck = CharacterDatabase.PQuery(
-            "SELECT 1 FROM character_trade_listing "
-            "WHERE id = {} AND status = 3 AND buyer_account = {} "
-            "LIMIT 1",
-            listingId,
-            buyerAccount);
-
-        if (!reserveCheck)
+        bool const sold = price <= CHARACTER_TRADE_MAX_PRICE && TradeTablesReady() &&
+            CharacterDatabase.CommitSingleRowUpdates({
+                Trinity::StringFormat(
+                    "UPDATE character_trade_listing SET status=1,buyer_account={},sold_at=CURRENT_TIMESTAMP "
+                    "WHERE id={} AND guid={} AND seller_account={} AND price={} AND currency_type=1 AND status=0",
+                    buyerAccount, listingId, guid, sellerAccount, price),
+                TradeDebit(buyerAccount, price),
+                Trinity::StringFormat(
+                    "UPDATE characters SET account={} WHERE guid={} AND account={} AND online=0 "
+                    "AND NOT EXISTS (SELECT 1 FROM appdata.character_archive_log WHERE guid={}) "
+                    "AND NOT EXISTS (SELECT 1 FROM character_banned WHERE guid={} AND active=1 AND bannedby<>'CharacterTrade')",
+                    buyerAccount, guid, sellerAccount, guid, guid),
+                Trinity::StringFormat("UPDATE appdata.account_data SET point=point+{} WHERE id={}", sellerPayout, sellerAccount),
+                TradeUnlock(guid),
+                Trinity::StringFormat(
+                    "INSERT INTO character_trade_log (listing_id,guid,seller_account,buyer_account,price,currency_type,completed_at) "
+                    "VALUES ({},{},{},{},{},{},CURRENT_TIMESTAMP)",
+                    listingId, guid, sellerAccount, buyerAccount, price, currencyType)
+            });
+        if (!sold)
         {
             CharacterTradeProcessingListings.erase(listingId);
-            SendCharacterTradeError(player, "다른 사용자가 먼저 구매 처리 중입니다.");
-            return;
-        }
-
-        DebitCharacterTradeCurrency(buyerAccount, currencyType, price);
-
-        uint64 buyerPointAfterDebit = 0;
-        uint64 buyerRPointAfterDebit = 0;
-        if (!GetCharacterTradeBalances(buyerAccount, buyerPointAfterDebit, buyerRPointAfterDebit)
-            || GetCharacterTradeSelectedBalance(currencyType, buyerPointAfterDebit, buyerRPointAfterDebit) != buyerBalance - price)
-        {
-            RestoreCharacterTradeListing(listingId);
-            CharacterTradeProcessingListings.erase(listingId);
-            SendCharacterTradeError(
-                player,
-                std::string(GetCharacterTradeCurrencyName(currencyType)) + " 결제 처리에 실패했습니다.");
+            SendCharacterTradeError(player, "구매 완료를 확인하지 못했습니다. 매물과 잔액을 확인해주세요.");
             SendCharacterTradeBalance(player);
             return;
         }
 
-        CharacterDatabase.DirectPExecute(
-            "UPDATE characters "
-            "SET account = {} "
-            "WHERE guid = {} AND account = {} AND online = 0",
-            buyerAccount,
-            guid,
-            sellerAccount);
-
-        QueryResult transferCheck = CharacterDatabase.PQuery(
-            "SELECT 1 FROM characters WHERE guid = {} AND account = {} LIMIT 1",
-            guid,
-            buyerAccount);
-
-        if (!transferCheck)
-        {
-            CreditCharacterTradeCurrency(buyerAccount, currencyType, price);
-            RestoreCharacterTradeListing(listingId);
-            CharacterTradeProcessingListings.erase(listingId);
-            SendCharacterTradeError(player, "캐릭터 소유권 이전에 실패하여 결제를 취소했습니다.");
-            SendCharacterTradeBalance(player);
-            return;
-        }
-
-        CreditCharacterTradeCurrency(sellerAccount, currencyType, sellerPayout);
-
-        CharacterDatabase.DirectPExecute(
-            "UPDATE character_trade_listing "
-            "SET status = 1, buyer_account = {}, sold_at = CURRENT_TIMESTAMP "
-            "WHERE id = {} AND status = 3",
-            buyerAccount,
-            listingId);
-
-        QueryResult soldCheck = CharacterDatabase.PQuery(
-            "SELECT 1 FROM character_trade_listing "
-            "WHERE id = {} AND status = 1 AND buyer_account = {} "
-            "LIMIT 1",
-            listingId,
-            buyerAccount);
-
-        if (!soldCheck)
-        {
-            CharacterDatabase.DirectPExecute(
-                "UPDATE characters SET account = {} WHERE guid = {} AND account = {} AND online = 0",
-                sellerAccount,
-                guid,
-                buyerAccount);
-            CreditCharacterTradeCurrency(buyerAccount, currencyType, price);
-            DebitCharacterTradeCurrency(sellerAccount, currencyType, sellerPayout);
-            RestoreCharacterTradeListing(listingId);
-            RefreshCharacterTradeRealmCounts(sellerAccount, buyerAccount);
-            CharacterTradeProcessingListings.erase(listingId);
-            SendCharacterTradeError(player, "거래 완료 기록에 실패하여 구매를 취소했습니다.");
-            SendCharacterTradeBalance(player);
-            return;
-        }
-
-        if (!RemoveCharacterTradeBan(characterName))
-        {
-            CharacterDatabase.DirectPExecute(
-                "UPDATE characters SET account = {} WHERE guid = {} AND account = {} AND online = 0",
-                sellerAccount,
-                guid,
-                buyerAccount);
-            CreditCharacterTradeCurrency(buyerAccount, currencyType, price);
-            DebitCharacterTradeCurrency(sellerAccount, currencyType, sellerPayout);
-            CharacterDatabase.DirectPExecute(
-                "UPDATE character_trade_listing SET status = 0, buyer_account = 0, sold_at = NULL WHERE id = {}",
-                listingId);
-            RefreshCharacterTradeRealmCounts(sellerAccount, buyerAccount);
-            CharacterTradeProcessingListings.erase(listingId);
-            SendCharacterTradeError(player, "캐릭터 거래 잠금 해제에 실패하여 구매를 취소했습니다.");
-            SendCharacterTradeBalance(player);
-            return;
-        }
-
-        // 거래 로그의 price는 구매자가 실제 결제한 총 판매가를 유지한다.
-        // 판매자 실지급액 = price - tradeFee.
-        (void)tradeFee;
-
-        CharacterDatabase.DirectPExecute(
-            "INSERT INTO character_trade_log "
-            "(listing_id, guid, seller_account, buyer_account, price, currency_type, completed_at) "
-            "VALUES ({}, {}, {}, {}, {}, {}, CURRENT_TIMESTAMP)",
-            listingId,
-            guid,
-            sellerAccount,
-            buyerAccount,
-            price,
-            currencyType);
-
+        sCharacterCache->UpdateCharacterAccountId(ObjectGuid::Create<HighGuid::Player>(guid), buyerAccount);
         RefreshCharacterTradeRealmCounts(sellerAccount, buyerAccount);
 
         uint64 remainingPoint = 0;
