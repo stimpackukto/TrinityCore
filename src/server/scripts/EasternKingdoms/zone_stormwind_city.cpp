@@ -38,6 +38,7 @@ EndContentData */
 #include "ObjectMgr.h"
 #include "ObjectAccessor.h"
 #include "Player.h"
+#include "QuestDef.h"
 #include "ScriptedEscortAI.h"
 #include "ScriptedGossip.h"
 #include "TemporarySummon.h"
@@ -552,6 +553,360 @@ namespace
         return true;
     }
 
+    constexpr uint32 SiegeQuest = 13377;
+    constexpr uint32 SiegeKing = 32401;
+    constexpr uint32 SiegeMage = 32402;
+    constexpr uint32 SiegeGuard = 32391;
+    constexpr uint32 SiegeBoss = 31530;
+
+    // Faranell's normal-world spawn marks the lower Apothecarium floor.
+    // Copy only its position; never modify or load the normal-phase creature.
+    bool Apothecarium(Position& out)
+    {
+        static Position const anchor = []() -> Position
+        {
+            for (auto const& pair : sObjectMgr->GetAllCreatureData())
+            {
+                auto const& data = pair.second;
+                if (data.id == 2055 && data.mapId == 0 && data.spawnPoint.GetPositionZ() < 0.0f &&
+                    data.spawnPoint.GetPositionX() > 1200.0f && data.spawnPoint.GetPositionX() < 1900.0f &&
+                    data.spawnPoint.GetPositionY() > 0.0f && data.spawnPoint.GetPositionY() < 700.0f)
+                    return data.spawnPoint;
+            }
+            return {};
+        }();
+        out = anchor;
+        return anchor.GetPositionX() > 0.0f;
+    }
+
+    bool OnSiege(Player const* player)
+    {
+        return player->GetTeam() == ALLIANCE && player->GetQuestStatus(SiegeQuest) == QUEST_STATUS_INCOMPLETE;
+    }
+
+    bool ReturnFromSiege(Player* player)
+    {
+        if (!player->IsAlive() || player->IsBeingTeleported() || player->IsInCombat() || player->GetVehicle())
+            return false;
+        return player->TeleportTo(0, -8445.0f, 335.0f, 122.58f, 5.29f);
+    }
+
+    struct RallyCommander : ScriptedAI
+    {
+        explicit RallyCommander(Creature* c) : ScriptedAI(c) { }
+
+        bool OnGossipHello(Player* player) override
+        {
+            if (!OnSiege(player) && player->GetQuestStatus(SiegeQuest) != QUEST_STATUS_COMPLETE)
+                return false;
+
+            ClearGossipMenuFor(player);
+            if (OnSiege(player))
+                AddGossipItemFor(player, GOSSIP_ICON_CHAT, "공격 준비가 됐습니다. 국왕 폐하와 합류하겠습니다.", GOSSIP_SENDER_MAIN, GOSSIP_ACTION_INFO_DEF);
+            AddGossipItemFor(player, GOSSIP_ICON_CHAT, "스톰윈드 왕궁으로 돌아가겠습니다.", GOSSIP_SENDER_MAIN, GOSSIP_ACTION_INFO_DEF + 1);
+            SendGossipMenuFor(player, player->GetGossipTextId(me), me->GetGUID());
+            return true;
+        }
+
+        bool OnGossipSelect(Player* player, uint32, uint32 listId) override
+        {
+            uint32 action = GetGossipActionFor(player, listId);
+            CloseGossipMenuFor(player);
+            if (player->GetTeam() != ALLIANCE || !player->HasAura(FatePhase) || player->GetPhaseMask() != 128)
+                return true;
+            if (action == GOSSIP_ACTION_INFO_DEF + 1 && (OnSiege(player) || player->GetQuestStatus(SiegeQuest) == QUEST_STATUS_COMPLETE))
+            {
+                ReturnFromSiege(player);
+                return true;
+            }
+            if (action != GOSSIP_ACTION_INFO_DEF || !OnSiege(player))
+                return true;
+            if (!player->IsAlive() || player->IsInCombat() || player->IsBeingTeleported() || player->IsInFlight() || player->GetVehicle())
+            {
+                me->Whisper("전투나 탑승을 끝내고 다시 말을 걸어 주시오.", LANG_UNIVERSAL, player);
+                return true;
+            }
+
+            Position pos;
+            if (!Apothecarium(pos) || !sObjectMgr->GetCreatureTemplate(SiegeKing) ||
+                !sObjectMgr->GetCreatureTemplate(SiegeMage) || !sObjectMgr->GetCreatureTemplate(SiegeGuard) ||
+                !sObjectMgr->GetCreatureTemplate(SiegeBoss))
+            {
+                player->GetSession()->SendNotification("실험실 좌표 또는 작전 NPC 데이터가 없습니다. 2055, 32401, 32402, 32391, 31530을 확인하세요.");
+                return true;
+            }
+            me->Whisper("선발대가 하수도를 돌파했소. 제이나가 열어 둔 길로 실험실에 진입하시오!", LANG_UNIVERSAL, player);
+            if (!player->TeleportTo(0, pos.GetPositionX(), pos.GetPositionY(), pos.GetPositionZ() + 0.4f, pos.GetOrientation()))
+                player->GetSession()->SendNotification("언더시티 진입에 실패했습니다. 다시 시도하세요.");
+            return true;
+        }
+    };
+
+    struct SiegeEnemy : ScriptedAI
+    {
+        explicit SiegeEnemy(Creature* c) : ScriptedAI(c) { }
+
+        void DamageDealt(Unit*, uint32& damage, DamageEffectType) override
+        {
+            uint32 cap = me->GetEntry() == SiegeBoss ? 480 : 220;
+            if (damage > cap)
+                damage = cap;
+        }
+
+        void DamageTaken(Unit* attacker, uint32& damage, DamageEffectType, SpellInfo const*) override
+        {
+            if (!attacker || !me->IsAlive())
+                return;
+            if (Player* source = attacker->GetCharmerOrOwnerPlayerOrPlayerItself())
+            {
+                if (source->GetGUID() != me->GetPrivateObjectOwner())
+                    damage = 0;
+            }
+            else if (damage >= me->GetHealth() && me->GetHealth() > 0)
+                damage = me->GetHealth() - 1;
+        }
+
+        void UpdateAI(uint32 diff) override
+        {
+            if (!UpdateVictim())
+                return;
+            if (me->GetEntry() == SiegeBoss)
+            {
+                if (_poison <= diff)
+                {
+                    _poison = 8000;
+                    DoCastVictim(744);
+                }
+                else
+                    _poison -= diff;
+            }
+            DoMeleeAttackIfReady();
+        }
+
+    private:
+        uint32 _poison = 4500;
+    };
+
+    struct SiegeLeader : ScriptedAI
+    {
+        explicit SiegeLeader(Creature* c) : ScriptedAI(c) { }
+
+        void DamageDealt(Unit*, uint32& damage, DamageEffectType) override
+        {
+            if (damage > 350)
+                damage = 350;
+        }
+
+        void SummonedCreatureDies(Creature* victim, Unit*) override
+        {
+            if (victim->GetGUID() == _enemy)
+            {
+                _enemy.Clear();
+                ++_stage;
+                _delay = 2500;
+            }
+        }
+
+        void Finish()
+        {
+            for (ObjectGuid guid : { _enemy, _mage })
+                if (!guid.IsEmpty())
+                    if (Creature* c = ObjectAccessor::GetCreature(*me, guid))
+                        c->DespawnOrUnsummon();
+            me->DespawnOrUnsummon();
+        }
+
+        void UpdateAI(uint32 diff) override
+        {
+            if (_delay > diff)
+            {
+                _delay -= diff;
+                return;
+            }
+            _delay = 1000;
+            Player* player = ObjectAccessor::GetPlayer(*me, me->GetPrivateObjectOwner());
+            if (!player || !player->IsAlive() || !player->HasAura(FatePhase) ||
+                !me->IsWithinDistInMap(player, 55.0f))
+            {
+                Finish();
+                return;
+            }
+
+            if (++_ticks > 900)
+            {
+                RallyRetreat(player);
+                Finish();
+                return;
+            }
+            if (_stage == 4 || (_stage != 3 && player->GetQuestStatus(SiegeQuest) == QUEST_STATUS_COMPLETE))
+            {
+                if (player->GetQuestStatus(SiegeQuest) == QUEST_STATUS_COMPLETE && ReturnFromSiege(player))
+                    Finish();
+                else if (player->GetQuestStatus(SiegeQuest) != QUEST_STATUS_COMPLETE)
+                    Finish();
+                return;
+            }
+            if (!OnSiege(player) && !(_stage == 3 && player->GetQuestStatus(SiegeQuest) == QUEST_STATUS_COMPLETE))
+            {
+                RallyRetreat(player);
+                Finish();
+                return;
+            }
+
+            if (_stage == 3)
+            {
+                // Some world databases represent this event by one proxy kill.
+                if (Quest const* quest = sObjectMgr->GetQuestTemplate(SiegeQuest); quest && OnSiege(player))
+                {
+                    int32 credit = quest->RequiredNpcOrGo[0];
+                    if (credit > 0 && quest->RequiredNpcOrGoCount[0] == 1 &&
+                        !quest->RequiredNpcOrGo[1] && !quest->RequiredNpcOrGo[2] && !quest->RequiredNpcOrGo[3] &&
+                        !player->GetReqKillOrCastCurrentCount(SiegeQuest, credit))
+                        player->KilledMonsterCredit(uint32(credit));
+                }
+                if (OnSiege(player))
+                    player->AreaExploredOrEventHappens(SiegeQuest);
+                if (player->GetQuestStatus(SiegeQuest) != QUEST_STATUS_COMPLETE)
+                {
+                    player->GetSession()->SendNotification("퓨트리스 처치 후 퀘스트 목표를 확인하세요. 브롤에게 돌아갑니다.");
+                    RallyRetreat(player);
+                    Finish();
+                    return;
+                }
+                me->Whisper("퓨트리스가 쓰러졌다. 왕궁으로 돌아가자. 그곳에서 내게 보고하라.", LANG_UNIVERSAL, player);
+                _stage = 4;
+                _delay = 5000;
+                return;
+            }
+
+            if (_mage.IsEmpty())
+            {
+                TempSummon* mage = me->SummonCreature(SiegeMage, me->GetFirstCollisionPosition(2.0f, 1.57f),
+                    TEMPSUMMON_TIMED_DESPAWN, 16min, 0, 0, player->GetGUID());
+                if (!mage)
+                {
+                    RallyRetreat(player);
+                    Finish();
+                    return;
+                }
+                mage->SetFaction(FACTION_FRIENDLY);
+                mage->SetReactState(REACT_PASSIVE);
+                mage->SetImmuneToAll(true);
+                mage->ReplaceAllNpcFlags(UNIT_NPC_FLAG_NONE);
+                _mage = mage->GetGUID();
+                me->Whisper("실험실을 장악하라! 내가 앞을 막을 테니 놈들을 쓰러뜨려라!", LANG_UNIVERSAL, player);
+                _delay = 3000;
+                return;
+            }
+
+            if (!_enemy.IsEmpty())
+            {
+                Creature* foe = ObjectAccessor::GetCreature(*me, _enemy);
+                if (!foe || !me->IsWithinDistInMap(foe, 60.0f))
+                {
+                    RallyRetreat(player);
+                    Finish();
+                    return;
+                }
+                if (foe->IsAlive() && _ticks % 4 == 0 && foe->GetHealth() > 500)
+                    if (Creature* mage = ObjectAccessor::GetCreature(*me, _mage))
+                        mage->CastSpell(foe, 8407, true);
+                if (foe->IsAlive() && me->GetVictim() == foe && me->IsWithinMeleeRange(foe))
+                    DoMeleeAttackIfReady();
+                return;
+            }
+
+            bool boss = _stage == 2;
+            TempSummon* foe = me->SummonCreature(boss ? SiegeBoss : SiegeGuard,
+                me->GetFirstCollisionPosition(4.0f, _stage == 1 ? 1.0f : 0.0f),
+                TEMPSUMMON_TIMED_OR_DEAD_DESPAWN, 10min, 0, 0, player->GetGUID());
+            if (!foe)
+            {
+                RallyRetreat(player);
+                Finish();
+                return;
+            }
+            _enemy = foe->GetGUID();
+            foe->AIM_Initialize(new SiegeEnemy(foe));
+            foe->SetFaction(14);
+            foe->ReplaceAllNpcFlags(UNIT_NPC_FLAG_NONE);
+            foe->SetImmuneToAll(false);
+            foe->RemoveUnitFlag(UNIT_FLAG_NON_ATTACKABLE);
+            foe->RemoveUnitFlag(UNIT_FLAG_UNINTERACTIBLE);
+            foe->RemoveUnitFlag(UNIT_FLAG_PACIFIED);
+            foe->RemoveUnitFlag(UNIT_FLAG_NON_ATTACKABLE_2);
+            foe->SetReactState(REACT_DEFENSIVE);
+            foe->SetLevel(player->GetLevel());
+            foe->SetMaxHealth(boss ? 36000 : 8000);
+            foe->SetFullHealth();
+            foe->ResetPlayerDamageReq();
+            foe->SetRegenerateHealth(false);
+            foe->SetLootMode(0);
+            foe->SetDisableReputationGain(true);
+            if (boss)
+                foe->Whisper("늦었군. 너희도 내 역병의 표본이 될 것이다!", LANG_UNIVERSAL, player);
+            foe->AI()->AttackStart(player);
+            me->Attack(foe, true);
+        }
+
+    private:
+        static void RallyRetreat(Player* player)
+        {
+            Position pos;
+            if (RallyPoint(player->GetMap(), pos))
+                player->TeleportTo(0, pos.GetPositionX(), pos.GetPositionY(), pos.GetPositionZ(), 0.0f);
+        }
+
+        ObjectGuid _mage;
+        ObjectGuid _enemy;
+        uint32 _ticks = 0;
+        uint32 _delay = 1500;
+        uint8 _stage = 0;
+    };
+
+    void JoinSiege(Player* player)
+    {
+        if (!player->IsInWorld() || !player->IsAlive() || player->GetMapId() != 0 ||
+            player->GetTeam() != ALLIANCE || player->IsBeingTeleported())
+            return;
+        Position room;
+        if ((!OnSiege(player) && player->GetQuestStatus(SiegeQuest) != QUEST_STATUS_COMPLETE) ||
+            !Apothecarium(room) || !player->IsWithinDist3d(&room, 55.0f))
+            return;
+        if (!player->HasAura(FatePhase) && player->GetPhaseMask() == 1)
+            player->AddAura(FatePhase, player);
+        if (!player->HasAura(FatePhase) || player->GetPhaseMask() != 128)
+            return;
+
+        FindCreatureOptions options;
+        options.CreatureId = SiegeKing;
+        options.PrivateObjectOwnerGuid = player->GetGUID();
+        options.IsAlive = true;
+        if (player->FindNearestCreatureWithOptions(70.0f, options))
+            return;
+        if (player->GetQuestStatus(SiegeQuest) == QUEST_STATUS_COMPLETE)
+        {
+            ReturnFromSiege(player);
+            return;
+        }
+        if (!OnSiege(player))
+            return;
+
+        TempSummon* king = player->SummonCreature(SiegeKing, player->GetFirstCollisionPosition(2.0f, 0.0f),
+            TEMPSUMMON_TIMED_DESPAWN, 17min, 0, 0, player->GetGUID());
+        if (!king)
+        {
+            player->GetSession()->SendNotification("작전 병력 소환에 실패했습니다. 왕궁으로 복귀합니다.");
+            ReturnFromSiege(player);
+            return;
+        }
+        king->AIM_Initialize(new SiegeLeader(king));
+        king->SetReactState(REACT_PASSIVE);
+        king->SetFaction(FACTION_FRIENDLY);
+        king->SetImmuneToAll(true);
+        king->ReplaceAllNpcFlags(UNIT_NPC_FLAG_NONE);
+    }
+
     void EnsureRallyPoint(Player* player)
     {
         if (!player->IsInWorld() || player->GetMapId() != 0 || player->GetTeam() != ALLIANCE || !AtRallyStage(player))
@@ -568,6 +923,8 @@ namespace
 
         if (TempSummon* broll = player->SummonCreature(Broll, pos, TEMPSUMMON_TIMED_DESPAWN, 30min))
         {
+            broll->AIM_Initialize(new RallyCommander(broll));
+            broll->SetNpcFlag(UNIT_NPC_FLAG_GOSSIP);
             broll->SetFaction(FACTION_FRIENDLY);
             broll->SetReactState(REACT_PASSIVE);
             broll->SetImmuneToAll(true);
@@ -579,7 +936,7 @@ namespace
 
     void OpenRallyPortal(Creature* jaina, Player* player)
     {
-        if (jaina->GetMapId() != 0 || !HasKillingTime(player))
+        if (jaina->GetMapId() != 0 || !AtRallyStage(player))
             return;
         if (!jaina->FindNearestGameObject(FatePortal, 8.0f))
         {
@@ -617,7 +974,7 @@ struct npc_jaina_stormwind_13369 : public ScriptedAI
     bool OnGossipHello(Player* player) override
     {
         ClearGossipMenuFor(player);
-        if (player->IsAlive() && HasKillingTime(player))
+        if (player->IsAlive() && AtRallyStage(player))
         {
             AddGossipItemFor(player, GOSSIP_ICON_CHAT, "언더시티로 가는 차원문을 열어 주세요.", GOSSIP_SENDER_MAIN, GOSSIP_ACTION_INFO_DEF + 2);
             SendGossipMenuFor(player, player->GetGossipTextId(me), me->GetGUID());
@@ -706,7 +1063,7 @@ struct go_fate_portal_13369 : public GameObjectAI
             return true;
         }
 
-        bool const toTirisfal = HasKillingTime(player);
+        bool const toTirisfal = AtRallyStage(player);
         if (me->GetMapId() != 0 || (!toTirisfal && !HasFateQuest(player)))
             return reject("의지와 맞서는 운명 또는 시간 보내기 퀘스트가 필요합니다.");
         Position destination;
@@ -752,8 +1109,16 @@ public:
                     OpenRallyPortal(jaina, player);
     }
 
+    void OnPlayerResurrected(Player* player) override
+    {
+        if (player->IsInWorld() && player->GetMapId() == 0 && player->GetZoneId() == 1497 && OnSiege(player))
+            JoinSiege(player);
+    }
+
     void OnLogin(Player* player, bool /*firstLogin*/) override
     {
+        if (player->GetMapId() == 0 && player->GetZoneId() == 1497 && AtRallyStage(player))
+            JoinSiege(player);
         if (player->GetMapId() == 0 && player->GetZoneId() == Tirisfal)
             EnsureRallyPoint(player);
         if (player->GetMapId() != 1 || player->GetTeam() != ALLIANCE ||
@@ -772,6 +1137,8 @@ public:
         {
             if (zone == Tirisfal)
                 EnsureRallyPoint(player);
+            else
+                JoinSiege(player);
             return;
         }
         if (player->GetTeam() == ALLIANCE && (player->GetMapId() != 1 || zone != FateOrgrimmar) && player->HasAura(FatePhase) && !player->IsBeingTeleported())
