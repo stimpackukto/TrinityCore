@@ -36,6 +36,8 @@ EndContentData */
 #include "ScriptedEscortAI.h"
 #include "ScriptedGossip.h"
 #include "TemporarySummon.h"
+#include <map>
+#include <vector>
 
 /*######
 ## npc_lord_gregor_lescovar
@@ -508,8 +510,94 @@ public:
     }
 };
 
+// Fate, Up Against Your Will. Keep Stormwind in its normal phase.
+// The database spawn manages private copies for nearby quest holders.
+struct npc_jaina_stormwind_13369 : public ScriptedAI
+{
+    explicit npc_jaina_stormwind_13369(Creature* creature) : ScriptedAI(creature)
+    {
+        me->SetReactState(REACT_PASSIVE);
+        me->SetImmuneToAll(true);
+        if (!me->IsSummon())
+            me->SetPrivateObjectOwner(me->GetGUID());
+    }
+
+    static bool Eligible(Player const* player)
+    {
+        if (!player || !player->IsAlive() || player->GetTeam() != ALLIANCE)
+            return false;
+
+        QuestStatus status = player->GetQuestStatus(13369);
+        return status == QUEST_STATUS_INCOMPLETE || status == QUEST_STATUS_COMPLETE;
+    }
+
+    void UpdateAI(uint32 diff) override
+    {
+        if (me->IsSummon())
+            return;
+
+        if (_timer > diff)
+        {
+            _timer -= diff;
+            return;
+        }
+        _timer = 1000;
+
+        for (auto it = _copies.begin(); it != _copies.end();)
+        {
+            Player* player = ObjectAccessor::GetPlayer(*me, it->first);
+            Creature* copy = ObjectAccessor::GetCreature(*me, it->second);
+            if (copy && copy->IsAlive() && Eligible(player) && me->IsWithinDistInMap(player, 55.0f))
+            {
+                ++it;
+                continue;
+            }
+            if (copy)
+                copy->DespawnOrUnsummon();
+            it = _copies.erase(it);
+        }
+
+        std::vector<Player*> players;
+        me->GetPlayerListInGrid(players, 50.0f);
+        for (Player* player : players)
+        {
+            if (!Eligible(player) || _copies.count(player->GetGUID()))
+                continue;
+
+            if (TempSummon* copy = me->SummonCreature(me->GetEntry(), me->GetPosition(),
+                TEMPSUMMON_DEAD_DESPAWN, 0s, 0, 0, player->GetGUID()))
+                _copies.emplace(player->GetGUID(), copy->GetGUID());
+        }
+    }
+
+    bool OnGossipHello(Player* player) override
+    {
+        ClearGossipMenuFor(player);
+        if (me->GetPrivateObjectOwner() == player->GetGUID() && Eligible(player))
+        {
+            AddGossipItemFor(player, GOSSIP_ICON_CHAT, "제이나 님, 오그리마에는 왜 가는 건가요?", GOSSIP_SENDER_MAIN, GOSSIP_ACTION_INFO_DEF);
+            SendGossipMenuFor(player, player->GetGossipTextId(me), me->GetGUID());
+        }
+        return true;
+    }
+
+    bool OnGossipSelect(Player* player, uint32 /*menuId*/, uint32 gossipListId) override
+    {
+        uint32 action = GetGossipActionFor(player, gossipListId);
+        CloseGossipMenuFor(player);
+        if (action == GOSSIP_ACTION_INFO_DEF && me->GetPrivateObjectOwner() == player->GetGUID() && Eligible(player))
+            me->Whisper("분노의 관문에서 무슨 일이 있었는지 스랄에게 직접 들어야 해요. 부디 호드를 자극하지 말아 주세요.", LANG_UNIVERSAL, player);
+        return true;
+    }
+
+private:
+    uint32 _timer = 0;
+    std::map<ObjectGuid, ObjectGuid> _copies;
+};
+
 void AddSC_stormwind_city()
 {
+    RegisterCreatureAI(npc_jaina_stormwind_13369);
     new npc_tyrion();
     new npc_tyrion_spybot();
     new npc_lord_gregor_lescovar();
