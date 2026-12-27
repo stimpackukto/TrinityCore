@@ -36,6 +36,8 @@ EndContentData */
 #include "ScriptedCreature.h"
 #include "ScriptedGossip.h"
 #include "TemporarySummon.h"
+#include <map>
+#include <vector>
 
 /*######
 ## npc_shenthul
@@ -834,8 +836,102 @@ public:
     }
 };
 
+// Alliance delegation in Grommash Hold. Only the three phase-128 spawns
+// use this AI. In particular, do not replace the Horde event's Jaina AI.
+struct npc_fate_delegation_13369 : public ScriptedAI
+{
+    explicit npc_fate_delegation_13369(Creature* creature) : ScriptedAI(creature) { }
+
+    void Reset() override
+    {
+        me->SetReactState(REACT_PASSIVE);
+        me->SetFaction(FACTION_FRIENDLY);
+        me->SetImmuneToAll(true);
+        me->ReplaceAllNpcFlags(me->GetEntry() == Thrall ? UNIT_NPC_FLAG_QUESTGIVER : UNIT_NPC_FLAG_NONE);
+        _listeners.clear();
+        _timer = 0;
+    }
+
+    void UpdateAI(uint32 diff) override
+    {
+        if (me->GetEntry() != Thrall)
+            return;
+        if (_timer > diff)
+        {
+            _timer -= diff;
+            return;
+        }
+        _timer = 1000;
+
+        for (auto it = _listeners.begin(); it != _listeners.end();)
+        {
+            Player* player = ObjectAccessor::GetPlayer(*me, it->first);
+            if (!player || !player->HasAura(60815) || !me->IsWithinDistInMap(player, 35.0f))
+                it = _listeners.erase(it);
+            else
+                ++it;
+        }
+
+        std::vector<Player*> players;
+        me->GetPlayerListInGrid(players, 18.0f);
+        for (Player* player : players)
+        {
+            if (player->GetTeam() != ALLIANCE || !player->HasAura(60815))
+                continue;
+
+            QuestStatus status = player->GetQuestStatus(13369);
+            if (status != QUEST_STATUS_INCOMPLETE && status != QUEST_STATUS_COMPLETE)
+                continue;
+
+            uint32& elapsed = _listeners[player->GetGUID()];
+            if (elapsed >= 25)
+                continue;
+
+            // Address each arrival separately. Quest interaction stays available
+            // even if another actor is missing or the player skips the scene.
+            switch (elapsed++)
+            {
+                case 0:
+                    Speak(Jaina, player, "스랄, 분노의 관문에서 대체 무슨 일이 있었나요? 바리안 국왕은 전쟁을 준비하고 있어요.");
+                    break;
+                case 5:
+                    Speak(Thrall, player, "제이나, 그 역병을 퍼뜨리라고 명령한 자는 내가 아니오. 우리 전사들도 그곳에서 목숨을 잃었소.");
+                    break;
+                case 10:
+                    Speak(Sylvanas, player, "퓨트리스와 바리마트라스가 반란을 일으켰소. 언더시티는 이미 그들의 손에 넘어갔지.");
+                    break;
+                case 15:
+                    Speak(Thrall, player, "우리는 언더시티를 되찾을 것이오. 지금 얼라이언스와 호드가 싸우면 리치 왕만 웃게 될 거요.");
+                    break;
+                case 20:
+                    Speak(Jaina, player, "국왕께 사실대로 전하겠어요. 부디 우리가 다시 만날 때도 이렇게 마주 앉아 이야기할 수 있기를 바라요.");
+                    break;
+                case 24:
+                    Speak(Thrall, player, "그대도 내 말을 들었겠지. 이리 오시오. 바리안 국왕에게 전할 말이 있소.");
+                    break;
+            }
+        }
+    }
+
+private:
+    static constexpr uint32 Thrall = 32363;
+    static constexpr uint32 Sylvanas = 32365;
+    static constexpr uint32 Jaina = 31418;
+
+    void Speak(uint32 entry, Player* player, char const* line)
+    {
+        Creature* speaker = entry == Thrall ? me : me->FindNearestCreature(entry, 8.0f);
+        if (speaker && speaker->GetPhaseMask() == 128)
+            speaker->Whisper(line, LANG_UNIVERSAL, player);
+    }
+
+    uint32 _timer = 0;
+    std::map<ObjectGuid, uint32> _listeners;
+};
+
 void AddSC_orgrimmar()
 {
+    RegisterCreatureAI(npc_fate_delegation_13369);
     new npc_shenthul();
     new npc_thrall_warchief();
     new npc_overlord_runthak_orgrimmar();
