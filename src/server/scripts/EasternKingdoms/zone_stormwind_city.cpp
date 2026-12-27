@@ -532,9 +532,29 @@ namespace
         return player->GetTeam() == ALLIANCE && (status == QUEST_STATUS_INCOMPLETE || status == QUEST_STATUS_COMPLETE);
     }
 
+    constexpr uint32 SiegeQuest = 13377;
+
     bool AtRallyStage(Player const* player)
     {
-        return HasKillingTime(player) || (player->GetQuestRewardStatus(KillingTime) && !player->GetQuestRewardStatus(13377));
+        if (player->GetTeam() != ALLIANCE || player->GetQuestRewardStatus(SiegeQuest))
+            return false;
+
+        QuestStatus const status = player->GetQuestStatus(SiegeQuest);
+        return status == QUEST_STATUS_INCOMPLETE || status == QUEST_STATUS_COMPLETE ||
+            HasKillingTime(player) || player->GetQuestRewardStatus(KillingTime);
+    }
+
+    bool RestoreBattlePhase(Player* player, uint32 zone)
+    {
+        if (!player->IsInWorld() || player->GetMapId() != 0 || (zone != Tirisfal && zone != 1497) ||
+            !AtRallyStage(player))
+            return false;
+
+        // GM mode keeps its visibility override. Disabling it rebuilds the mask from auras.
+        if (!player->HasAura(FatePhase) && (player->GetPhaseMask() == 1 ||
+            player->GetPhaseMask() == 128 || player->IsGameMaster()))
+            player->AddAura(FatePhase, player);
+        return player->HasAura(FatePhase);
     }
 
     bool RallyPoint(Map* map, Position& pos, float offset = 0.0f)
@@ -553,7 +573,6 @@ namespace
         return true;
     }
 
-    constexpr uint32 SiegeQuest = 13377;
     constexpr uint32 SiegeKing = 32401;
     constexpr uint32 SiegeMage = 32402;
     constexpr uint32 SiegeGuard = 32391;
@@ -873,8 +892,6 @@ namespace
         if ((!OnSiege(player) && player->GetQuestStatus(SiegeQuest) != QUEST_STATUS_COMPLETE) ||
             !Apothecarium(room) || !player->IsWithinDist3d(&room, 55.0f))
             return;
-        if (!player->HasAura(FatePhase) && player->GetPhaseMask() == 1)
-            player->AddAura(FatePhase, player);
         if (!player->HasAura(FatePhase) || player->GetPhaseMask() != 128)
             return;
 
@@ -916,13 +933,14 @@ namespace
         if (!RallyPoint(player->GetMap(), pos) || !player->IsWithinDist3d(&pos, 40.0f))
             return;
 
-        if (!player->HasAura(FatePhase) && player->GetPhaseMask() == 1)
-            player->AddAura(FatePhase, player);
-        if (player->GetPhaseMask() != 128 || !player->HasAura(FatePhase) || player->FindNearestCreature(Broll, 50.0f))
+        if ((!player->IsGameMaster() && player->GetPhaseMask() != 128) || !player->HasAura(FatePhase) ||
+            player->FindNearestCreature(Broll, 50.0f))
             return;
 
         if (TempSummon* broll = player->SummonCreature(Broll, pos, TEMPSUMMON_TIMED_DESPAWN, 30min))
         {
+            // Never inherit the summoning GM's all-phases mask.
+            broll->SetPhaseMask(128, true);
             broll->AIM_Initialize(new RallyCommander(broll));
             broll->SetNpcFlag(UNIT_NPC_FLAG_GOSSIP);
             broll->SetFaction(FACTION_FRIENDLY);
@@ -1098,6 +1116,10 @@ public:
 
     void OnQuestStatusChange(Player* player, uint32 questId) override
     {
+        if ((questId == SiegeQuest || questId == KillingTime) && player->IsInWorld() &&
+            RestoreBattlePhase(player, player->GetZoneId()) && player->GetZoneId() == Tirisfal)
+            EnsureRallyPoint(player);
+
         if (questId == 13377 && player->GetQuestRewardStatus(13377) && player->GetMapId() == 0 &&
             player->GetTeam() == ALLIANCE && player->HasAura(FatePhase))
             player->RemoveAurasDueToSpell(FatePhase);
@@ -1111,16 +1133,14 @@ public:
 
     void OnPlayerResurrected(Player* player) override
     {
-        if (player->IsInWorld() && player->GetMapId() == 0 && player->GetZoneId() == 1497 && OnSiege(player))
-            JoinSiege(player);
+        if (player->IsInWorld() && player->GetMapId() == 0)
+            OnUpdateZone(player, player->GetZoneId(), player->GetAreaId());
     }
 
     void OnLogin(Player* player, bool /*firstLogin*/) override
     {
-        if (player->GetMapId() == 0 && player->GetZoneId() == 1497 && AtRallyStage(player))
-            JoinSiege(player);
-        if (player->GetMapId() == 0 && player->GetZoneId() == Tirisfal)
-            EnsureRallyPoint(player);
+        if (player->GetMapId() == 0)
+            OnUpdateZone(player, player->GetZoneId(), player->GetAreaId());
         if (player->GetMapId() != 1 || player->GetTeam() != ALLIANCE ||
             !player->IsWithinDist3d(1921.13f, -4148.94f, 40.637f, 45.0f) ||
             player->GetPhaseMask() != 1 || player->HasAura(FatePhase))
@@ -1133,7 +1153,7 @@ public:
 
     void OnUpdateZone(Player* player, uint32 zone, uint32 /*area*/) override
     {
-        if (player->GetMapId() == 0 && (zone == Tirisfal || zone == 1497) && player->GetTeam() == ALLIANCE && AtRallyStage(player))
+        if (RestoreBattlePhase(player, zone))
         {
             if (zone == Tirisfal)
                 EnsureRallyPoint(player);
