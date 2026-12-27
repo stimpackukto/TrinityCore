@@ -113,7 +113,6 @@ static TaskScheduler g_DeathRaceScheduler;
 
 static constexpr uint32 DEATH_RACE_MAP_ID = 1;
 static constexpr uint32 DEATH_RACE_ZONE_ID = 400;
-static constexpr uint32 DEATH_RACE_AREA_ID = 2240;
 
 static constexpr uint32 DEATH_RACE_RACER_ENTRY = 40281;
 static constexpr uint32 DEATH_RACE_OIL_ENTRY = 25781;
