@@ -1436,6 +1436,8 @@ bool GameObject::ActivateToQuest(Player const* target) const
             return false;
         if (GetMapId() == 1)
             return target->HasAura(60815); // allow return even after abandoning
+        if (GetMapId() == 0 && target->GetQuestRewardStatus(13371) && !target->GetQuestRewardStatus(13377))
+            return true; // permit another attempt after a wipe or an abandoned quest
         QuestStatus rally = target->GetQuestStatus(13371);
         if (GetMapId() == 0 && (rally == QUEST_STATUS_INCOMPLETE || rally == QUEST_STATUS_COMPLETE))
             return true;
