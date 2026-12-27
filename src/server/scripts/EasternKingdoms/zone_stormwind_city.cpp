@@ -39,6 +39,7 @@ EndContentData */
 #include "ScriptedEscortAI.h"
 #include "ScriptedGossip.h"
 #include "TemporarySummon.h"
+#include "WorldSession.h"
 
 /*######
 ## npc_lord_gregor_lescovar
@@ -595,23 +596,53 @@ struct go_fate_portal_13369 : public GameObjectAI
 {
     explicit go_fate_portal_13369(GameObject* go) : GameObjectAI(go) { }
 
+    bool OnReportUse(Player* player) override
+    {
+        // Use the same interaction checks as CMSG_GAMEOBJ_USE.
+        if (!player->IsBeingTeleported())
+            me->Use(player);
+        return true;
+    }
+
     bool OnGossipHello(Player* player) override
     {
-        if (!CanTravelForFate(player) || player->GetTeam() != ALLIANCE)
+        if (player->IsBeingTeleported())
             return true;
 
-        if (me->GetMapId() == 0 && HasFateQuest(player) && player->GetPhaseMask() == 1)
+        auto reject = [player](char const* reason)
         {
-            // Phase before the destination map can expose normal Orgrimmar guards.
-            if (!player->AddAura(FatePhase, player))
-                return true;
-            if (player->GetPhaseMask() != 128 || !player->TeleportTo(1, 1921.13f, -4148.94f, 40.637f, 1.5708f))
-                player->RemoveAurasDueToSpell(FatePhase);
+            player->GetSession()->SendNotification("%s", reason);
+            return true;
+        };
+
+        if (player->GetTeam() != ALLIANCE || !CanTravelForFate(player))
+            return reject("지금은 차원문을 이용할 수 없습니다. 전투, 사망 또는 탑승 상태를 확인하세요.");
+
+        if (me->GetMapId() == 1)
+        {
+            if (!player->HasAura(FatePhase))
+                return reject("귀환에 필요한 오그리마 위상이 없습니다.");
+            if (!player->TeleportTo(0, -8445.0f, 335.0f, 122.58f, 5.29f))
+                return reject("스톰윈드로 이동하지 못했습니다.");
+            return true;
         }
-        else if (me->GetMapId() == 1 && player->HasAura(FatePhase))
+
+        if (me->GetMapId() != 0 || !HasFateQuest(player))
+            return reject("의지와 맞서는 운명 퀘스트를 수락해야 합니다.");
+        if (player->GetPhaseMask() != 1)
+            return reject("스톰윈드 기본 위상에서만 출발할 수 있습니다. GM 모드와 현재 위상을 확인하세요.");
+
+        if (!player->AddAura(FatePhase, player))
+            return reject("오그리마 위상 주문 60815를 적용하지 못했습니다.");
+        if (player->GetPhaseMask() != 128)
         {
-            // Allow retreat even after abandoning the quest.
-            player->TeleportTo(0, -8445.0f, 335.0f, 122.58f, 5.29f);
+            player->RemoveAurasDueToSpell(FatePhase);
+            return reject("오그리마 전용 위상으로 전환되지 않아 이동을 취소했습니다.");
+        }
+        if (!player->TeleportTo(1, 1921.13f, -4148.94f, 40.637f, 1.5708f))
+        {
+            player->RemoveAurasDueToSpell(FatePhase);
+            return reject("오그리마로 이동하지 못했습니다.");
         }
         return true;
     }
