@@ -112,6 +112,7 @@ FROM spell_custom_attr WHERE entry IN (47170,49882);
 
 - FCM 호출은 `custom_blackmarket.cpp` 등의 `SendFcmCategory` → `CustomRP.cpp` → GameLab `api/community/fcm/send_category.php` → FCM 순서다. 서버 설정 이름은 `STIMPACK_FCM_SECRET`, 인증 헤더는 `X-FCM-Secret`이다. curl 8.3 이상이 필요하며 환경 변수 누락 시 발송을 건너뛴다. 테스트 Realm의 암시장 알림 제외를 유지한다.
 - GitHub 기준 송수신 방식의 일치 여부를 배포 전에 점검한다. 수신 측이 헤더 인증을 지원하는지 확인한 후 송신 측을 전환한다. 기존 인증값 교체 여부와 실서버 발송 성공은 미확인이다. 인증값을 URL, 문서, 셸 기록이나 로그에 남기지 않는다.
+- GameLab main `77e565b`에 FCM 수신 헤더 지원을 추가했다. PHP에 `STIMPACK_FCM_SECRET`을 설정하면 헤더만 검사하고, 설정 전에는 기존 `FCM_TEST_SECRET` 요청 방식을 유지한다. 전환 전에 기존 호출자를 점검하고 양쪽 프로세스에 동일한 새 값을 설정한다. GitHub 반영을 확인했으며 PHP 구문 검사, 운영 배포 및 실제 발송은 미검증이다.
 - DB와 재시작 검증은 테스트에서 수행한다. 웹은 변경 PHP 파일의 구문 검사 후 실제 세션·권한·응답 코드와 오류 로그를 확인한다. 소스 파일과 SQL 외에 DB 권한, 설정, 서버 프로세스의 환경 변수까지 한 묶음으로 확인한다.
 
 ## 5. 작업을 이어갈 때
