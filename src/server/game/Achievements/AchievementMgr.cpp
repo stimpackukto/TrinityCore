@@ -932,11 +932,8 @@ void AchievementMgr::UpdateAchievementCriteria(AchievementCriteriaTypes type, ui
                 }
 
                 ProgressType progressType;
-                if (!progress)
-                    // 1st time. Start count.
-                    progressType = PROGRESS_SET;
-                else if (progress->date < (nextDailyResetTime - 2 * DAY))
-                    // last progress is older than 2 days. Player missed 1 day => Restart count.
+                // A login reset stamps the zero counter with today's date, but earns no credit.
+                if (!progress || !progress->counter || progress->date < (nextDailyResetTime - 2 * DAY))
                     progressType = PROGRESS_SET;
                 else if (progress->date < (nextDailyResetTime - DAY))
                     // last progress is between 1 and 2 days. => 1st time of the day.
@@ -1408,8 +1405,10 @@ void AchievementMgr::SetCriteriaProgress(AchievementCriteriaEntry const* entry, 
                 break;
         }
 
-        // not update (not mark as changed) if counter will have same value
-        if (progress->counter == newValue && !entry->StartTimer)
+        // Restarting a missed daily streak at 1 must persist a new date even if it was already 1.
+        bool const restartDailyStreak = entry->Type == ACHIEVEMENT_CRITERIA_TYPE_COMPLETE_DAILY_QUEST_DAILY &&
+            ptype == PROGRESS_SET && newValue == 1;
+        if (progress->counter == newValue && !entry->StartTimer && !restartDailyStreak)
             return;
 
         progress->counter = newValue;
