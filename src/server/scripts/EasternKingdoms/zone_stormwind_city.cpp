@@ -655,8 +655,13 @@ public:
 
     void OnLogin(Player* player, bool /*firstLogin*/) override
     {
-        if (player->GetMapId() == 1 && player->IsWithinDist3d(1921.13f, -4148.94f, 40.637f, 45.0f) &&
-            HasFateQuest(player) && player->GetPhaseMask() == 1 && !player->HasAura(FatePhase))
+        if (player->GetMapId() != 1 || player->GetTeam() != ALLIANCE ||
+            !player->IsWithinDist3d(1921.13f, -4148.94f, 40.637f, 45.0f) ||
+            player->GetPhaseMask() != 1 || player->HasAura(FatePhase))
+            return;
+
+        // Keep the return gate visible between handing in 13369 and reporting to Varian.
+        if (HasFateQuest(player) || (player->GetQuestRewardStatus(13369) && !player->GetQuestRewardStatus(13370)))
             player->AddAura(FatePhase, player);
     }
 
