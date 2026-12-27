@@ -1429,6 +1429,17 @@ void GameObject::Respawn()
 
 bool GameObject::ActivateToQuest(Player const* target) const
 {
+    // Quest 13369 uses one goober for both directions, without a template questId.
+    if (GetEntry() == 913369 && HasStringId("quest_13369_gate"))
+    {
+        if (target->GetTeam() != ALLIANCE)
+            return false;
+        if (GetMapId() == 1)
+            return target->HasAura(60815); // allow return even after abandoning
+        QuestStatus status = target->GetQuestStatus(13369);
+        return GetMapId() == 0 && (status == QUEST_STATUS_INCOMPLETE || status == QUEST_STATUS_COMPLETE);
+    }
+
     if (GetBindingStoneServant(GetEntry()))
         return CanUseBindingStone(this, target);
 
