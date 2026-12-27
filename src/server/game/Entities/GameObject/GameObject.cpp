@@ -1436,6 +1436,9 @@ bool GameObject::ActivateToQuest(Player const* target) const
             return false;
         if (GetMapId() == 1)
             return target->HasAura(60815); // allow return even after abandoning
+        QuestStatus rally = target->GetQuestStatus(13371);
+        if (GetMapId() == 0 && (rally == QUEST_STATUS_INCOMPLETE || rally == QUEST_STATUS_COMPLETE))
+            return true;
         QuestStatus status = target->GetQuestStatus(13369);
         return GetMapId() == 0 && (status == QUEST_STATUS_INCOMPLETE || status == QUEST_STATUS_COMPLETE);
     }
