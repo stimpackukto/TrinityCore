@@ -1380,7 +1380,11 @@ private:
                 static_cast<uint64_t>(minIncRP)
             );
 
-            WorldDatabase.Execute(ins.c_str());
+            if (!WorldDatabase.CommitSingleRowUpdates({ ins }))
+            {
+                TC_LOG_ERROR("custom", "[BM] Failed to confirm auction insert for item {}", item);
+                break;
+            }
             ++created;
         }
 
@@ -1395,8 +1399,11 @@ private:
                         created, attempts);
         }
 
+        if (!created)
+            return false;
+
         BroadcastSpawn(nullptr);
-        return created > 0;
+        return true;
     }
 };
 

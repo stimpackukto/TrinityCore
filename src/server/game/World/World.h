@@ -69,7 +69,6 @@ enum ShutdownExitCode : uint32
 enum WorldTimers
 {
     WUPDATE_AUCTIONS,
-    WUPDATE_AUCTIONS_PENDING,
     WUPDATE_UPTIME,
     WUPDATE_CORPSES,
     WUPDATE_EVENTS,

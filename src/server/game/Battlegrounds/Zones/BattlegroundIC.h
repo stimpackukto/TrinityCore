@@ -988,7 +988,7 @@ class BattlegroundIC : public Battleground
         bool LoadPersistentNodes();
         void SavePersistentNode(uint8 index);
 
-        static constexpr uint32 GuardCount = 4;
+        static constexpr uint32 GuardCount = 6;
         static constexpr uint32 RaiderCount = 6;
         static constexpr uint32 UnitSlots = GuardCount + RaiderCount;
         static constexpr uint32 FirstGuard = BG_IC_NPC_SPIRIT_GUIDE_7 + 1 + 2 * RegroupNpcCount;

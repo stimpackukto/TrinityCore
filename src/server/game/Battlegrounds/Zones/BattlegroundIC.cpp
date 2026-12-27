@@ -690,7 +690,7 @@ void BattlegroundIC::EventPlayerClickedOnFlag(Player* player, GameObject* target
                     ChatHandler(player->GetSession()).SendSysMessage("거점 수비대를 모두 처치해야 깃발을 사용할 수 있습니다.");
                     return;
                 }
-                if (outposts[i].attacked)
+                if (nodePoint[i].faction != TEAM_NEUTRAL)
                 {
                     NeutralizeOutpost(i);
                     return;
@@ -1232,7 +1232,7 @@ bool BattlegroundIC::SpawnSquad(uint8 index, bool raid)
     float const angle = float(urand(0, 359)) * 0.017453293f;
     for (uint32 i = 0; i < count; ++i)
     {
-        float const direction = angle + (raid ? 0.14f : 1.5707963f) * i;
+        float const direction = angle + (raid ? 0.14f : 6.2831853f / GuardCount) * i;
         float const radius = raid ? 22.0f : 6.0f;
         float const x = flag->GetPositionX() + radius * std::cos(direction);
         float const y = flag->GetPositionY() + radius * std::sin(direction);
@@ -1336,9 +1336,15 @@ void BattlegroundIC::UpdateOutposts(uint32 diff)
         if (nodePoint[index].faction == TEAM_NEUTRAL)
             continue;
 
+        if (!HasGuards(index))
+        {
+            NeutralizeOutpost(index);
+            continue;
+        }
+
         if (!state.attacked)
         {
-            if (state.delay || !HasGuards(index))
+            if (state.delay)
                 continue;
             state.attacked = SpawnSquad(index, true);
             if (state.attacked)
@@ -1357,11 +1363,6 @@ void BattlegroundIC::UpdateOutposts(uint32 diff)
                 state.delay = 30;
                 continue;
             }
-        }
-        if (!HasGuards(index))
-        {
-            NeutralizeOutpost(index);
-            continue;
         }
 
         uint32 const first = FirstGuard + index * UnitSlots;

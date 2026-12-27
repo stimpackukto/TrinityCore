@@ -296,18 +296,25 @@ void SendFcmCategory(uint32 categoryId, std::string const& /*categoryCode*/, std
 
     // curl 8.3+ expands the environment variable internally, outside argv and the URL.
     std::string command = Trinity::StringFormat(
-        "( nohup curl -q -fsS --connect-timeout 2 --max-time 8 "
+        "( trap '' HUP; response=$(curl -q -fsS --connect-timeout 2 --max-time 8 "
         "--variable '%STIMPACK_FCM_SECRET' --expand-header 'X-FCM-Secret: {{{{STIMPACK_FCM_SECRET}}}}' "
         "-G https://stimpack.pe.kr/api/community/fcm/send_category.php "
         "--data-urlencode {} --data-urlencode {} --data-urlencode {} --data-urlencode {} "
-        "--data-urlencode type=category_notice > /dev/null 2>&1 & )",
+        "--data-urlencode type=category_notice 2>/dev/null); status=$?; "
+        "if [ $status -ne 0 ]; then logger -t worldserver-fcm -- \"category={} curl_exit=$status\"; "
+        "elif ! printf '%s' \"$response\" | grep -Eq '\\\"success\\\"[[:space:]]*:[[:space:]]*true'; "
+        "then logger -t worldserver-fcm -- 'category={} unexpected or failed response'; fi ) </dev/null &",
         ShellEscape("account_id=" + std::to_string(targetAccountId)),
         ShellEscape("category=" + std::to_string(categoryId)),
         ShellEscape("title=" + title),
-        ShellEscape("body=" + body)
+        ShellEscape("body=" + body), categoryId, categoryId
     );
 
-    std::system(command.c_str());
+    if (std::system(command.c_str()) != 0)
+    {
+        TC_LOG_ERROR("custom", "[CustomRP] FCM launch failed, category={}", categoryId);
+        return;
+    }
 
     TC_LOG_INFO(
         "custom",
