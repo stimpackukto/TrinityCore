@@ -294,10 +294,17 @@ void SendFcmCategory(uint32 categoryId, std::string const& /*categoryCode*/, std
         return;
     }
 
-    // curl 8.3+ expands the environment variable internally, outside argv and the URL.
+    // Reject header injection before passing the secret through stdin.
+    if (std::string(secret).find_first_of("\r\n") != std::string::npos)
+    {
+        TC_LOG_ERROR("custom", "FCM disabled: STIMPACK_FCM_SECRET contains a line break");
+        return;
+    }
+
+    // curl 7.55+ reads headers from stdin; the secret stays outside argv and the URL.
     std::string command = Trinity::StringFormat(
-        "( trap '' HUP; response=$(curl -q -fsS --connect-timeout 2 --max-time 8 "
-        "--variable '%STIMPACK_FCM_SECRET' --expand-header 'X-FCM-Secret: {{{{STIMPACK_FCM_SECRET}}}}' "
+        "( trap '' HUP; response=$(printf 'X-FCM-Secret: %s\\n' \"$STIMPACK_FCM_SECRET\" | "
+        "curl -q -fsS --connect-timeout 2 --max-time 8 --header @- "
         "-G https://stimpack.pe.kr/api/community/fcm/send_category.php "
         "--data-urlencode {} --data-urlencode {} --data-urlencode {} --data-urlencode {} "
         "--data-urlencode type=category_notice 2>/dev/null); status=$?; "
