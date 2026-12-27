@@ -151,7 +151,7 @@ void WorldSession::HandleAuctionSellItem(WorldPacket& recvData)
     uint32 count[MAX_AUCTION_ITEMS];
     memset(count, 0, sizeof(count));
 
-    if (itemsCount > MAX_AUCTION_ITEMS)
+    if (!itemsCount || itemsCount > MAX_AUCTION_ITEMS)
     {
         SendAuctionCommandResult(nullptr, AUCTION_SELL_ITEM, ERR_AUCTION_DATABASE_ERROR);
         recvData.rfinish();
@@ -311,6 +311,12 @@ void WorldSession::HandleAuctionSellItem(WorldPacket& recvData)
         }
 
         AuctionHouseEntry const* AHEntry = sAuctionMgr->GetAuctionHouseEntry(auctioneerInfo->faction);
+        if (!AHEntry)
+        {
+            SendAuctionCommandResult(nullptr, AUCTION_SELL_ITEM, ERR_AUCTION_DATABASE_ERROR);
+            delete AH;
+            return;
+        }
         AH->houseId = AHEntry->ID;
     }
 
@@ -415,6 +421,7 @@ void WorldSession::HandleAuctionSellItem(WorldPacket& recvData)
             return;
         }
 
+        CharacterDatabaseTransaction trans = CharacterDatabase.BeginTransaction();
         sAuctionMgr->AddAItem(newItem);
         auctionHouse->AddAuction(AH);
         for (uint32 j = 0; j < itemsCount; ++j)
@@ -426,10 +433,8 @@ void WorldSession::HandleAuctionSellItem(WorldPacket& recvData)
             {
                 _player->MoveItemFromInventory(item2->GetBagSlot(), item2->GetSlot(), true);
 
-                CharacterDatabaseTransaction trans = CharacterDatabase.BeginTransaction();
                 item2->DeleteFromInventoryDB(trans);
                 item2->DeleteFromDB(trans);
-                CharacterDatabase.CommitTransaction(trans);
                 delete item2;
             }
             else // Item stack count is bigger than required count, update item stack count and save to database - cloned item will be used for auction
@@ -439,13 +444,10 @@ void WorldSession::HandleAuctionSellItem(WorldPacket& recvData)
                 _player->ItemRemovedQuestCheck(item2->GetEntry(), count[j]);
                 item2->SendUpdateToPlayer(_player);
 
-                CharacterDatabaseTransaction trans = CharacterDatabase.BeginTransaction();
                 item2->SaveToDB(trans);
-                CharacterDatabase.CommitTransaction(trans);
             }
         }
 
-        CharacterDatabaseTransaction trans = CharacterDatabase.BeginTransaction();
         newItem->SaveToDB(trans);
         AH->SaveToDB(trans);
 
@@ -462,7 +464,7 @@ void WorldSession::HandleAuctionSellItem(WorldPacket& recvData)
         GetPlayer()->UpdateAchievementCriteria(ACHIEVEMENT_CRITERIA_TYPE_CREATE_AUCTION, 1);
 
 		uint32 rp = GetRP(accountId);
-		ChatHandler(_player->GetSession()).PSendSysMessage("아이템등록후 현재 RP: %lld ", rp);
+		ChatHandler(_player->GetSession()).PSendSysMessage("아이템등록후 현재 RP: %u ", rp);
     }
 }
 
