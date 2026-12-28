@@ -542,6 +542,9 @@ private:
         if (!player->IsWithinDistInMap(creature, float(WG_RPGG_MAX_RANGE)))
             return SPELL_FAILED_OUT_OF_RANGE;
 
+        if (!player->IsWithinLOSInMap(creature))
+            return SPELL_FAILED_LINE_OF_SIGHT;
+
         if (IsSameTeamVehicle(player, creature))
             return SPELL_FAILED_BAD_TARGETS;
 
@@ -573,6 +576,9 @@ private:
             return;
 
         if (!player->IsWithinDistInMap(creature, float(WG_RPGG_MAX_RANGE)))
+            return;
+
+        if (!player->IsWithinLOSInMap(creature))
             return;
 
         if (IsSameTeamVehicle(player, creature))
