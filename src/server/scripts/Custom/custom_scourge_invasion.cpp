@@ -57,31 +57,10 @@
  */
 
 /*
- * Custom Update - 2026-07-30
- * The completion of all selected invasion zones now starts one global
- * 30-minute idle period instead of respawning each completed shard locally.
- * The next invasion time is persisted in custom_scourge_invasion_runtime,
- * survives a worldserver restart, and starts a newly randomized two-zone
- * invasion when the idle period expires.
- * During the idle period the Scourge Invasion UI displays the remaining
- * minutes and seconds through world states 9103, 9104, and 9105.
- */
-
-/*
- * Custom Update - 2026-09-01
- * Per-zone independent 30-minute invasion cycles
- *
- * - Each selected invasion zone completes independently.
- * - Completing one zone does not stop or reset the other selected zone.
- * - Each completed zone receives its own 30-minute maintenance timer.
- * - custom_scourge_invasion_state.cooldown_until stores each zone's
- *   persistent restart deadline.
- * - The timer survives a worldserver restart.
- * - When a local 30-minute timer expires, only that zone is reset.
- * - Existing minions are removed and new minion spawning is blocked
- *   throughout that zone's maintenance period.
- * - Idle HUD is shown only inside the selected zone currently waiting
- *   for its own restart.
+ * Each static source shard owns one progress record keyed by its DB spawn ID.
+ * Map callbacks only change their own sites. After map updates the world script
+ * reconciles zone timers and commits the changes together, even for unloaded grids.
+ * ObjectGuid is used only for live objects.
  */
 
 #include "ScriptMgr.h"
@@ -108,6 +87,8 @@
 #include <array>
 #include <cmath>
 #include <ctime>
+#include <iterator>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -118,7 +99,6 @@ namespace
     {
         DATA_INVADER_KILLED                    = 1,
         DATA_BOSS_DEFEATED                     = 2,
-        DATA_SITE_COMPLETED                    = 3,
         DATA_SOURCE_SHARD_GUID                 = 4,
         DATA_SHADOW_SUMMONED                   = 5,
         DATA_ENGINEER_REPAIR_CHANNEL           = 6,
@@ -312,6 +292,40 @@ namespace
         time_t CooldownUntil = 0;
     };
 
+    struct InvasionSite
+    {
+        uint32 ZoneId = 0;
+        ShardProgress Progress;
+        bool Dirty = false;
+        std::unordered_map<uint32, uint32> Participants;
+
+        void Reset()
+        {
+            Progress = {};
+            Participants.clear();
+            Dirty = true;
+        }
+
+        void Complete(time_t now)
+        {
+            Progress = { STAGE_COMPLETE, KILLS_TO_DAMAGE_SHARD, ENGINEER_COUNT, now + INVASION_IDLE_SECONDS };
+            Dirty = true;
+        }
+
+        bool RecordDefeat(time_t now)
+        {
+            if (Progress.Stage != STAGE_DAMAGED)
+                return false;
+
+            Dirty = true;
+            if (++Progress.BossCount < ENGINEER_COUNT)
+                return false;
+
+            Complete(now);
+            return true;
+        }
+    };
+
     bool IsScourgeInvasionMinion(uint32 entry)
     {
         return std::find(
@@ -403,10 +417,15 @@ namespace
             LoadConfiguration();
             LoadRuntimeEventState();
             LoadZoneStates();
-            LoadSelectedZones();
-            LoadZoneIdleTimes();
+            if (!LoadSites())
+            {
+                TC_LOG_ERROR("custom", "[Scourge Invasion] Cannot load source shards. Retrying in 10 seconds.");
+                _syncTimer = 10 * IN_MILLISECONDS;
+                return;
+            }
             CorrectStaticSpawnHeights();
             SyncEventState();
+            FlushChanges();
 
             SetDalaranPortalPhase(
                 IsEventActive() && HasAnyActiveSelectedZone(),
@@ -418,7 +437,18 @@ namespace
         void Update(uint32 diff)
         {
             if (!_initialized)
-                Initialize();
+            {
+                if (_syncTimer > diff)
+                    _syncTimer -= diff;
+                else
+                    Initialize();
+                return;
+            }
+
+            // MapManager has waited for the map workers by OnWorldUpdate.
+            // Do not query pending DB writes or mutate other maps from a creature AI.
+            SyncEventState();
+            FlushChanges();
 
             if (_idleHudUpdateTimer > diff)
                 _idleHudUpdateTimer -= diff;
@@ -427,15 +457,6 @@ namespace
                 _idleHudUpdateTimer = IN_MILLISECONDS;
                 UpdateIdleHudForAllPlayers();
             }
-
-            if (_syncTimer > diff)
-            {
-                _syncTimer -= diff;
-                return;
-            }
-
-            _syncTimer = 10 * IN_MILLISECONDS;
-            SyncEventState();
         }
 
         bool IsEventActive() const
@@ -452,38 +473,15 @@ namespace
 
         bool IsZoneIdleState(uint32 zoneId) const
         {
-            if (!IsEventActive() ||
-                !IsZoneSelected(zoneId) ||
-                IsZoneUnderAttack(zoneId))
-            {
-                return false;
-            }
-
-            auto const itr = _zoneNextInvasionTime.find(zoneId);
-            if (itr == _zoneNextInvasionTime.end())
-                return false;
-
-            return std::time(nullptr) < itr->second;
+            return IsEventActive() && IsZoneSelected(zoneId) && !IsZoneUnderAttack(zoneId) &&
+                _zoneNextInvasionTime.count(zoneId) != 0;
         }
 
-        uint32 GetZoneNextInvasionRemainingSeconds(
-            uint32 zoneId) const
+        uint32 GetZoneNextInvasionRemainingSeconds(uint32 zoneId) const
         {
-            if (!IsZoneIdleState(zoneId))
-                return 0;
-
-            auto const itr =
-                _zoneNextInvasionTime.find(zoneId);
-
-            if (itr == _zoneNextInvasionTime.end())
-                return 0;
-
+            auto const itr = _zoneNextInvasionTime.find(zoneId);
             time_t const now = std::time(nullptr);
-
-            if (now >= itr->second)
-                return 0;
-
-            return uint32(itr->second - now);
+            return itr != _zoneNextInvasionTime.end() && itr->second > now ? uint32(itr->second - now) : 0;
         }
 
         uint32 GetEventCycle() const
@@ -491,35 +489,22 @@ namespace
             return _eventCycle;
         }
 
+        InvasionSite* FindSite(Creature const* source)
+        {
+            if (!_initialized || !source || !source->GetSpawnId())
+                return nullptr;
+
+            auto itr = _sites.find(source->GetSpawnId());
+            return itr == _sites.end() ? nullptr : &itr->second;
+        }
+
+    private:
         void RestartZoneAfterIdle(uint32 zoneId)
         {
-            if (!IsEventActive() ||
-                !IsZoneSelected(zoneId))
-            {
-                return;
-            }
-
             _zoneNextInvasionTime.erase(zoneId);
-
-            /*
-             * 해당 지역의 완료된 수정 상태만 초기화한다.
-             * 다른 선택 지역의 진행 상태는 절대로 건드리지 않는다.
-             */
-            WorldDatabase.PExecute(
-                "UPDATE `custom_scourge_invasion_state` AS `state` "
-                "INNER JOIN `custom_scourge_invasion_spawn` AS `spawn` "
-                "ON `spawn`.`guid` = `state`.`shard_guid` "
-                "SET "
-                "`state`.`stage` = {}, "
-                "`state`.`kill_count` = 0, "
-                "`state`.`boss_count` = 0, "
-                "`state`.`cooldown_until` = NULL "
-                "WHERE `spawn`.`spawn_role` = 0 "
-                "AND `spawn`.`zone_id` = {} "
-                "AND `state`.`stage` = {}",
-                uint32(STAGE_ACTIVE),
-                zoneId,
-                uint32(STAGE_COMPLETE));
+            for (auto& pair : _sites)
+                if (pair.second.ZoneId == zoneId)
+                    pair.second.Reset();
 
             bool const wasUnderAttack =
                 IsZoneUnderAttack(zoneId);
@@ -547,6 +532,7 @@ namespace
             }
         }
 
+    public:
         bool GetPortalDestination(
             uint8 portalSlot,
             TeamId portalTeam,
@@ -756,94 +742,12 @@ namespace
                 phaseMask);
         }
 
-        ShardProgress LoadShardProgress(
-            uint32 shardGuid) const
-        {
-            ShardProgress progress;
-
-            QueryResult result =
-                WorldDatabase.PQuery(
-                    "SELECT `stage`, `kill_count`, "
-                    "`boss_count`, "
-                    "IFNULL(UNIX_TIMESTAMP(`cooldown_until`), 0) "
-                    "FROM `custom_scourge_invasion_state` "
-                    "WHERE `shard_guid` = {}",
-                    shardGuid);
-
-            if (!result)
-                return progress;
-
-            Field* fields = result->Fetch();
-
-            progress.Stage =
-                fields[0].GetUInt8();
-
-            progress.KillCount =
-                fields[1].GetUInt16();
-
-            progress.BossCount =
-                fields[2].GetUInt8();
-
-            progress.CooldownUntil =
-                time_t(fields[3].GetUInt64());
-
-            return progress;
-        }
-
-        void SaveShardProgress(
-            uint32 shardGuid,
-            ShardProgress const& progress) const
-        {
-            uint64 const cooldownUntil =
-                progress.CooldownUntil > 0
-                    ? uint64(progress.CooldownUntil)
-                    : 0;
-
-            WorldDatabase.PExecute(
-                "INSERT INTO `custom_scourge_invasion_state` "
-                "(`shard_guid`, `stage`, `kill_count`, "
-                "`boss_count`, `cooldown_until`) "
-                "VALUES ({}, {}, {}, {}, "
-                "IF({} = 0, NULL, FROM_UNIXTIME({}))) "
-                "ON DUPLICATE KEY UPDATE "
-                "`stage` = VALUES(`stage`), "
-                "`kill_count` = VALUES(`kill_count`), "
-                "`boss_count` = VALUES(`boss_count`), "
-                "`cooldown_until` = VALUES(`cooldown_until`)",
-                shardGuid,
-                uint32(progress.Stage),
-                uint32(progress.KillCount),
-                uint32(progress.BossCount),
-                cooldownUntil,
-                cooldownUntil);
-        }
-
-        void SaveShardRepairDeadline(
-            uint32 shardGuid,
-            time_t cooldownUntil) const
-        {
-            uint64 const deadline =
-                cooldownUntil > 0
-                    ? uint64(cooldownUntil)
-                    : 0;
-
-            WorldDatabase.PExecute(
-                "UPDATE `custom_scourge_invasion_state` "
-                "SET `cooldown_until` = "
-                "IF({} = 0, NULL, FROM_UNIXTIME({})) "
-                "WHERE `shard_guid` = {} "
-                "AND `stage` = {}",
-                deadline,
-                deadline,
-                shardGuid,
-                uint32(STAGE_DAMAGED));
-        }
-
         void SendWorldStates(Player* player) const
         {
             if (!player)
                 return;
 
+            std::lock_guard<std::mutex> lock(_hudMutex);
             bool const eventActive =
                 IsEventActive();
 
@@ -879,6 +783,7 @@ namespace
             if (!sourceShard)
                 return;
 
+            std::lock_guard<std::mutex> lock(_hudMutex);
             Map* map =
                 sourceShard->FindMap();
 
@@ -932,6 +837,7 @@ namespace
             if (!map)
                 return;
 
+            std::lock_guard<std::mutex> lock(_hudMutex);
             Map::PlayerList const& players =
                 map->GetPlayers();
 
@@ -994,6 +900,7 @@ namespace
             if (!player)
                 return;
 
+            std::lock_guard<std::mutex> lock(_hudMutex);
             uint32 const playerGuid =
                 player->GetGUID().GetCounter();
 
@@ -1028,75 +935,45 @@ namespace
             }
         }
 
-        void SetZoneUnderAttack(
-            uint32 zoneId,
-            bool underAttack)
+    private:
+        void SetZoneUnderAttack(uint32 zoneId, bool underAttack)
         {
-            _zoneStates[zoneId] =
-                underAttack;
-
-            WorldDatabase.PExecute(
-                "INSERT INTO "
-                "`custom_scourge_invasion_zone_state` "
-                "(`zone_id`, `world_state_id`, `is_active`) "
-                "VALUES ({}, {}, {}) "
-                "ON DUPLICATE KEY UPDATE "
-                "`is_active` = VALUES(`is_active`)",
-                zoneId,
-                GetWorldStateForZone(zoneId),
-                underAttack ? 1 : 0);
+            _zoneStates[zoneId] = underAttack;
+            _dirtyZones.insert(zoneId);
         }
 
-        void UpdateZoneAfterShardCompletion(
-            uint32 zoneId,
-            time_t cooldownUntil)
+        void ReconcileZone(uint32 zoneId, time_t now)
         {
-            if (!IsZoneSelected(zoneId))
-                return;
-
-            if (cooldownUntil > 0)
+            time_t deadline = 0;
+            for (auto const& pair : _sites)
             {
-                auto itr =
-                    _zoneNextInvasionTime.find(
-                        zoneId);
+                InvasionSite const& site = pair.second;
+                if (site.ZoneId != zoneId)
+                    continue;
 
-                if (itr ==
-                        _zoneNextInvasionTime.end() ||
-                    itr->second < cooldownUntil)
+                if (site.Progress.Stage != STAGE_COMPLETE)
                 {
-                    _zoneNextInvasionTime[
-                        zoneId] = cooldownUntil;
+                    // An incomplete site always takes precedence over a stale zone flag.
+                    if (!IsZoneUnderAttack(zoneId))
+                        SetZoneUnderAttack(zoneId, true);
+                    return;
                 }
+                deadline = std::max(deadline, site.Progress.CooldownUntil);
             }
 
-            QueryResult result =
-                WorldDatabase.PQuery(
-                    "SELECT COUNT(*) "
-                    "FROM `custom_scourge_invasion_spawn` "
-                    "AS `spawn` "
-                    "LEFT JOIN "
-                    "`custom_scourge_invasion_state` "
-                    "AS `state` "
-                    "ON `state`.`shard_guid` = "
-                    "`spawn`.`guid` "
-                    "WHERE `spawn`.`spawn_role` = 0 "
-                    "AND `spawn`.`zone_id` = {} "
-                    "AND (`state`.`stage` IS NULL "
-                    "OR `state`.`stage` <> {})",
-                    zoneId,
-                    uint32(STAGE_COMPLETE));
+            if (!deadline)
+                return;
 
-            bool const hasRemainingShard =
-                result &&
-                result->Fetch()[0]
-                    .GetUInt64() > 0;
-
-            if (!hasRemainingShard)
+            if (now >= deadline)
             {
-                SetZoneUnderAttack(
-                    zoneId,
-                    false);
+                RestartZoneAfterIdle(zoneId);
+                return;
+            }
 
+            _zoneNextInvasionTime[zoneId] = deadline;
+            if (IsZoneUnderAttack(zoneId))
+            {
+                SetZoneUnderAttack(zoneId, false);
                 BroadcastWorldStates();
 
                 SetDalaranPortalPhase(
@@ -1120,6 +997,7 @@ namespace
             }
         }
 
+    public:
         void UpdateCombatParticipation(
             Creature* sourceShard)
         {
@@ -1139,14 +1017,11 @@ namespace
             if (!map)
                 return;
 
-            uint32 const shardGuid =
-                sourceShard->GetGUID()
-                    .GetCounter();
+            InvasionSite* site = FindSite(sourceShard);
+            if (!site)
+                return;
 
-            std::unordered_map<uint32, uint32>&
-                participants =
-                    _combatParticipationSeconds[
-                        shardGuid];
+            auto& participants = site->Participants;
 
             Map::PlayerList const& players =
                 map->GetPlayers();
@@ -1187,30 +1062,16 @@ namespace
             if (!sourceShard)
                 return;
 
-            uint32 const shardGuid =
-                sourceShard->GetGUID()
-                    .GetCounter();
-
-            auto const participantsItr =
-                _combatParticipationSeconds.find(
-                    shardGuid);
-
-            if (participantsItr ==
-                _combatParticipationSeconds.end())
-            {
+            InvasionSite* site = FindSite(sourceShard);
+            if (!site)
                 return;
-            }
 
-            Map* map =
-                sourceShard->FindMap();
-
+            // Consume participation exactly once, before any reward callbacks.
+            std::unordered_map<uint32, uint32> participants;
+            participants.swap(site->Participants);
+            Map* map = sourceShard->FindMap();
             if (!map)
-            {
-                _combatParticipationSeconds.erase(
-                    participantsItr);
-
                 return;
-            }
 
             Map::PlayerList const& players =
                 map->GetPlayers();
@@ -1232,12 +1093,11 @@ namespace
                 }
 
                 auto const playerItr =
-                    participantsItr->second.find(
+                    participants.find(
                         player->GetGUID()
                             .GetCounter());
 
-                if (playerItr ==
-                        participantsItr->second.end() ||
+                if (playerItr == participants.end() ||
                     playerItr->second <
                         MINIMUM_COMBAT_PARTICIPATION_SECONDS)
                 {
@@ -1248,16 +1108,6 @@ namespace
                     ITEM_INVASION_CYCLE_REWARD,
                     1);
             }
-
-            _combatParticipationSeconds.erase(
-                participantsItr);
-        }
-
-        void ClearCombatParticipation(
-            uint32 shardGuid)
-        {
-            _combatParticipationSeconds.erase(
-                shardGuid);
         }
 
     private:
@@ -1335,154 +1185,72 @@ namespace
             }
         }
 
-        void LoadSelectedZones()
+        bool LoadSites()
         {
+            // Never attach an orphaned runtime GUID to a zone by timestamp or row order.
+            QueryResult result = WorldDatabase.Query(
+                "SELECT s.`guid`, s.`zone_id`, p.`stage`, p.`kill_count`, p.`boss_count`, "
+                "IFNULL(UNIX_TIMESTAMP(p.`cooldown_until`), 0) "
+                "FROM `custom_scourge_invasion_spawn` s "
+                "LEFT JOIN `custom_scourge_invasion_state` p ON p.`shard_guid` = s.`guid` "
+                "WHERE s.`spawn_role` = 0 ORDER BY s.`guid`");
+            if (!result)
+                return false;
+
+            _sites.clear();
             _selectedZoneIds.clear();
-
-            for (ZoneWorldState const& zoneState :
-                ScourgeInvasionZones)
-            {
-                if (IsZoneUnderAttack(
-                        zoneState.ZoneId))
-                {
-                    _selectedZoneIds.insert(
-                        zoneState.ZoneId);
-                }
-            }
-
-            /*
-             * 서버 재시작 시 한 지역이 이미 완료되어
-             * is_active = 0 이더라도 state 테이블에서
-             * 원래 선택되었던 지역을 복원한다.
-             */
-            if (!_eventWasActive)
-                return;
-
-            QueryResult result =
-                WorldDatabase.Query(
-                    "SELECT DISTINCT "
-                    "`spawn`.`zone_id` "
-                    "FROM "
-                    "`custom_scourge_invasion_spawn` "
-                    "AS `spawn` "
-                    "INNER JOIN "
-                    "`custom_scourge_invasion_state` "
-                    "AS `state` "
-                    "ON `state`.`shard_guid` = "
-                    "`spawn`.`guid` "
-                    "WHERE `spawn`.`spawn_role` = 0");
-
-            if (!result)
-                return;
-
+            time_t const now = std::time(nullptr);
+            std::unordered_set<uint32> configured;
             do
             {
-                uint32 const zoneId =
-                    result->Fetch()[0]
-                        .GetUInt32();
-
-                for (ZoneWorldState const&
-                    zoneState :
-                    ScourgeInvasionZones)
-                {
-                    if (zoneState.ZoneId ==
-                        zoneId)
-                    {
-                        _selectedZoneIds.insert(
-                            zoneId);
-
-                        break;
-                    }
-                }
-            }
-            while (result->NextRow());
-        }
-
-        void LoadZoneIdleTimes()
-        {
-            _zoneNextInvasionTime.clear();
-
-            if (!_eventWasActive)
-                return;
-
-            QueryResult result =
-                WorldDatabase.Query(
-                    "SELECT "
-                    "`spawn`.`zone_id`, "
-                    "MAX(IFNULL("
-                    "UNIX_TIMESTAMP("
-                    "`state`.`cooldown_until`), 0)) "
-                    "FROM "
-                    "`custom_scourge_invasion_spawn` "
-                    "AS `spawn` "
-                    "INNER JOIN "
-                    "`custom_scourge_invasion_state` "
-                    "AS `state` "
-                    "ON `state`.`shard_guid` = "
-                    "`spawn`.`guid` "
-                    "WHERE `spawn`.`spawn_role` = 0 "
-                    "AND `state`.`stage` = 2 "
-                    "GROUP BY `spawn`.`zone_id`");
-
-            if (!result)
-                return;
-
-            time_t const now =
-                std::time(nullptr);
-
-            do
-            {
-                Field* fields =
-                    result->Fetch();
-
-                uint32 const zoneId =
-                    fields[0].GetUInt32();
-
-                time_t cooldownUntil =
-                    time_t(
-                        fields[1].GetUInt64());
-
-                if (!IsZoneSelected(zoneId))
+                Field* fields = result->Fetch();
+                uint32 const spawnId = fields[0].GetUInt32();
+                uint32 const zoneId = fields[1].GetUInt32();
+                if (!spawnId || !GetWorldStateForZone(zoneId))
                     continue;
 
-                /*
-                 * 이전 전역 30분 방식과 호환.
-                 * 기존 완료 데이터는 cooldown_until이
-                 * NULL이므로 해당 지역에 새 30분 시간을
-                 * 설정한다.
-                 */
-                if (!cooldownUntil)
-                {
-                    cooldownUntil =
-                        now +
-                        time_t(
-                            INVASION_IDLE_SECONDS);
+                configured.insert(zoneId);
+                InvasionSite& site = _sites[spawnId];
+                site.ZoneId = zoneId;
+                if (!_eventWasActive)
+                    continue;
 
-                    WorldDatabase.PExecute(
-                        "UPDATE "
-                        "`custom_scourge_invasion_state` "
-                        "AS `state` "
-                        "INNER JOIN "
-                        "`custom_scourge_invasion_spawn` "
-                        "AS `spawn` "
-                        "ON `spawn`.`guid` = "
-                        "`state`.`shard_guid` "
-                        "SET "
-                        "`state`.`cooldown_until` = "
-                        "FROM_UNIXTIME({}) "
-                        "WHERE "
-                        "`spawn`.`spawn_role` = 0 "
-                        "AND `spawn`.`zone_id` = {} "
-                        "AND `state`.`stage` = {}",
-                        uint64(cooldownUntil),
-                        zoneId,
-                        uint32(STAGE_COMPLETE));
-                }
+                if (IsZoneUnderAttack(zoneId))
+                    _selectedZoneIds.insert(zoneId);
 
-                _zoneNextInvasionTime[
-                    zoneId] = cooldownUntil;
+                if (fields[2].IsNull())
+                    continue;
+
+                ShardProgress& progress = site.Progress;
+                progress.Stage = fields[2].GetUInt8();
+                progress.KillCount = fields[3].GetUInt16();
+                progress.BossCount = fields[4].GetUInt8();
+                progress.CooldownUntil = time_t(fields[5].GetUInt64());
+
+                // A stage-1 deadline is a repair timer, never a zone restart time.
+                // Do not replay rewards when recovering an interrupted completion.
+                if ((progress.Stage == STAGE_DAMAGED && progress.BossCount >= ENGINEER_COUNT) ||
+                    (progress.Stage == STAGE_COMPLETE && !progress.CooldownUntil))
+                    site.Complete(now);
+
+                if (progress.Stage != STAGE_ACTIVE || progress.KillCount)
+                    _selectedZoneIds.insert(zoneId);
             }
             while (result->NextRow());
+
+            if (configured.size() < ACTIVE_INVASION_ZONE_COUNT)
+                return false;
+
+            // If one legacy cooldown cannot be mapped, keep the other site's progress.
+            if (_eventWasActive && _selectedZoneIds.size() == 1)
+            {
+                configured.erase(*_selectedZoneIds.begin());
+                auto replacement = configured.begin();
+                std::advance(replacement, urand(0, uint32(configured.size() - 1)));
+                _selectedZoneIds.insert(*replacement);
+                SetZoneUnderAttack(*replacement, true);
+            }
+            return true;
         }
 
         void CorrectStaticSpawnHeights()
@@ -1616,64 +1384,22 @@ namespace
                 return;
             }
 
-            if (!_eventWasActive)
-            {
-                _eventWasActive = true;
-                StartNewEventCycle();
-                return;
-            }
-
-            if (!_selectedZoneIds.empty() &&
-                _selectedZoneIds.size() !=
-                    ACTIVE_INVASION_ZONE_COUNT)
+            if (!_eventWasActive || _selectedZoneIds.size() != ACTIVE_INVASION_ZONE_COUNT)
             {
                 StartNewEventCycle();
                 return;
             }
 
-            if (_selectedZoneIds.empty())
-            {
-                StartNewEventCycle();
-                return;
-            }
-
-            std::array<uint32, 6>
-                expiredZoneIds =
-                {{
-                    0, 0, 0, 0, 0, 0
-                }};
-
-            uint8 expiredZoneCount = 0;
-
-            for (auto const& pair :
-                _zoneNextInvasionTime)
-            {
-                if (now >= pair.second &&
-                    expiredZoneCount <
-                        expiredZoneIds.size())
-                {
-                    expiredZoneIds[
-                        expiredZoneCount++] =
-                            pair.first;
-                }
-            }
-
-            for (uint8 index = 0;
-                 index < expiredZoneCount;
-                 ++index)
-            {
-                RestartZoneAfterIdle(
-                    expiredZoneIds[index]);
-            }
+            for (uint32 zoneId : _selectedZoneIds)
+                ReconcileZone(zoneId, now);
         }
 
         void StartNewEventCycle()
         {
-            WorldDatabase.Execute(
-                "DELETE FROM "
-                "`custom_scourge_invasion_state`");
+            // A new event only clears registered sites. Leave unrelated legacy IDs alone.
+            for (auto& pair : _sites)
+                pair.second.Reset();
 
-            _combatParticipationSeconds.clear();
             _selectedZoneIds.clear();
             _zoneNextInvasionTime.clear();
 
@@ -1687,10 +1413,15 @@ namespace
                     false);
             }
 
-            std::array<uint8, 6> zoneIndexes =
-            {{
-                0, 1, 2, 3, 4, 5
-            }};
+            std::array<uint8, 6> zoneIndexes = {};
+            uint32 zoneCount = 0;
+            for (uint8 i = 0; i < ScourgeInvasionZones.size(); ++i)
+                for (auto const& pair : _sites)
+                    if (pair.second.ZoneId == ScourgeInvasionZones[i].ZoneId)
+                    {
+                        zoneIndexes[zoneCount++] = i;
+                        break;
+                    }
 
             std::array<
                 char const*,
@@ -1706,13 +1437,7 @@ namespace
                     ACTIVE_INVASION_ZONE_COUNT;
                  ++index)
             {
-                uint8 const randomIndex =
-                    uint8(
-                        urand(
-                            index,
-                            uint32(
-                                zoneIndexes.size() -
-                                1)));
+                uint8 const randomIndex = uint8(urand(index, zoneCount - 1));
 
                 std::swap(
                     zoneIndexes[index],
@@ -1742,7 +1467,7 @@ namespace
 
             _eventWasActive = true;
 
-            SaveRuntimeEventState();
+            _runtimeDirty = true;
             BroadcastWorldStates();
             SetDalaranPortalPhase(true);
 
@@ -1777,33 +1502,58 @@ namespace
                     false);
             }
 
-            _combatParticipationSeconds.clear();
+            for (auto& pair : _sites)
+                pair.second.Participants.clear();
             _selectedZoneIds.clear();
             _zoneNextInvasionTime.clear();
             _eventWasActive = false;
 
-            SaveRuntimeEventState();
+            _runtimeDirty = true;
             BroadcastWorldStates();
             SetDalaranPortalPhase(false);
         }
 
-        void SaveRuntimeEventState()
+        void FlushChanges()
         {
-            /*
-             * next_invasion_time 컬럼은 기존 DB 호환을 위해
-             * 유지하지만 지역별 사이클에서는 사용하지 않는다.
-             */
-            WorldDatabase.PExecute(
-                "INSERT INTO "
-                "`custom_scourge_invasion_runtime` "
-                "(`id`, `event_active`, "
-                "`next_invasion_time`) "
-                "VALUES (1, {}, 0) "
-                "ON DUPLICATE KEY UPDATE "
-                "`event_active` = "
-                "VALUES(`event_active`), "
-                "`next_invasion_time` = 0",
-                _eventWasActive ? 1 : 0);
+            if (!_runtimeDirty && _dirtyZones.empty() &&
+                std::none_of(_sites.begin(), _sites.end(), [](auto const& pair) { return pair.second.Dirty; }))
+                return;
+
+            // One ordered write per changed world tick. No map callback reads the DB
+            // to discover whether the previous kill, repair or reset was committed.
+            auto transaction = WorldDatabase.BeginTransaction();
+            for (auto& pair : _sites)
+            {
+                InvasionSite& site = pair.second;
+                if (!site.Dirty)
+                    continue;
+
+                ShardProgress const& p = site.Progress;
+                transaction->PAppend(
+                    "INSERT INTO `custom_scourge_invasion_state` "
+                    "(`shard_guid`, `stage`, `kill_count`, `boss_count`, `cooldown_until`) "
+                    "VALUES ({}, {}, {}, {}, FROM_UNIXTIME(NULLIF({}, 0))) "
+                    "ON DUPLICATE KEY UPDATE `stage` = VALUES(`stage`), `kill_count` = VALUES(`kill_count`), "
+                    "`boss_count` = VALUES(`boss_count`), `cooldown_until` = VALUES(`cooldown_until`)",
+                    pair.first, uint32(p.Stage), uint32(p.KillCount), uint32(p.BossCount), uint64(p.CooldownUntil));
+                site.Dirty = false;
+            }
+
+            for (uint32 zoneId : _dirtyZones)
+                transaction->PAppend(
+                    "INSERT INTO `custom_scourge_invasion_zone_state` (`zone_id`, `world_state_id`, `is_active`) "
+                    "VALUES ({}, {}, {}) ON DUPLICATE KEY UPDATE `is_active` = VALUES(`is_active`)",
+                    zoneId, GetWorldStateForZone(zoneId), IsZoneUnderAttack(zoneId) ? 1 : 0);
+
+            if (_runtimeDirty)
+                transaction->PAppend(
+                    "INSERT INTO `custom_scourge_invasion_runtime` (`id`, `event_active`, `next_invasion_time`) "
+                    "VALUES (1, {}, 0) ON DUPLICATE KEY UPDATE `event_active` = VALUES(`event_active`), "
+                    "`next_invasion_time` = 0", _eventWasActive ? 1 : 0);
+
+            WorldDatabase.DirectCommitTransaction(transaction);
+            _runtimeDirty = false;
+            _dirtyZones.clear();
         }
 
         void BroadcastWorldStates() const
@@ -1829,6 +1579,7 @@ namespace
 
         void UpdateIdleHudForAllPlayers() const
         {
+            std::lock_guard<std::mutex> lock(_hudMutex);
             for (auto const& sessionPair :
                 sWorld->GetAllSessions())
             {
@@ -2112,13 +1863,12 @@ namespace
             time_t>
             _zoneNextInvasionTime;
 
-        std::unordered_map<
-            uint32,
-            std::unordered_map<
-                uint32,
-                uint32>>
-            _combatParticipationSeconds;
+        // Populated at startup only. Each site belongs to exactly one base map.
+        std::unordered_map<uint32, InvasionSite> _sites;
+        std::unordered_set<uint32> _dirtyZones;
+        bool _runtimeDirty = false;
 
+        mutable std::mutex _hudMutex;
         mutable std::unordered_set<uint32>
             _hudVisiblePlayers;
 
@@ -2416,17 +2166,7 @@ namespace
             {
                 SnapToGround(me);
 
-                _shardGuid =
-                    me->GetGUID()
-                        .GetCounter();
-
-                _progress =
-                    sScourgeInvasion
-                        .LoadShardProgress(
-                            _shardGuid);
-
-                _lastSavedKillCount =
-                    _progress.KillCount;
+                _site = sScourgeInvasion.FindSite(me);
 
                 _updateTimer =
                     IN_MILLISECONDS;
@@ -2449,106 +2189,89 @@ namespace
                     sScourgeInvasion
                         .GetEventCycle();
 
+                if (!_site)
+                {
+                    HideShard();
+                    return;
+                }
+
                 FindExistingVisuals();
                 ApplyProgressState();
 
                 sScourgeInvasion
                     .UpdateShardHud(
                         me,
-                        _progress);
+                        _site->Progress);
             }
 
             void SetData(
                 uint32 type,
                 uint32 data) override
             {
-                if (type ==
-                    DATA_INVADER_KILLED)
+                if (!_site || !data || _eventCycle != sScourgeInvasion.GetEventCycle() ||
+                    !sScourgeInvasion.IsEventActive() || !sScourgeInvasion.IsZoneSelected(_site->ZoneId) ||
+                    sScourgeInvasion.IsZoneIdleState(_site->ZoneId))
+                    return;
+
+                if (type == DATA_BOSS_DEFEATED)
                 {
-                    if (!sScourgeInvasion
-                            .IsEventActive() ||
-                        !sScourgeInvasion
-                            .IsZoneSelected(
-                                me->GetZoneId()) ||
-                        sScourgeInvasion
-                            .IsZoneIdleState(
-                                me->GetZoneId()) ||
-                        _progress.Stage !=
-                            STAGE_ACTIVE ||
-                        !data)
+                    if (_site->RecordDefeat(std::time(nullptr)))
                     {
-                        return;
+                        ResetRepairTracking();
+                        HideShard();
+                        RemoveSiteVisuals();
+                        sScourgeInvasion.GrantCycleReward(me);
+                        sScourgeInvasion.UpdateShardHud(me, _site->Progress);
                     }
+                    return;
+                }
+
+                if (type == DATA_INVADER_KILLED && _site->Progress.Stage == STAGE_ACTIVE)
+                {
 
                     uint16 const
                         previousKillCount =
-                            _progress.KillCount;
+                            _site->Progress.KillCount;
 
                     uint32 const
                         updatedKillCount =
                             std::min<uint32>(
                                 KILLS_TO_DAMAGE_SHARD,
                                 uint32(
-                                    _progress
+                                    _site->Progress
                                         .KillCount) +
                                     data);
 
-                    _progress.KillCount =
+                    _site->Progress.KillCount =
                         uint16(
                             updatedKillCount);
 
                     SpawnIntermediateBosses(
                         previousKillCount,
-                        _progress.KillCount);
+                        _site->Progress.KillCount);
 
-                    if (_progress.KillCount >=
+                    if (_site->Progress.KillCount >=
                         KILLS_TO_DAMAGE_SHARD)
                     {
-                        _progress.Stage =
+                        _site->Progress.Stage =
                             STAGE_DAMAGED;
 
-                        _progress.BossCount = 0;
-                        _progress.CooldownUntil = 0;
+                        _site->Progress.BossCount = 0;
+                        _site->Progress.CooldownUntil = 0;
 
                         ResetRepairTracking();
-                        SaveProgress();
+                        _site->Dirty = true;
                         HideShard();
                         EnsureSiteVisuals();
                         EnsureDamagedShard();
                     }
-                    else if (
-                        _progress.KillCount >=
-                        _lastSavedKillCount +
-                            SAVE_EVERY_KILLS)
-                    {
-                        SaveProgress();
-                    }
+                    else if (_site->Progress.KillCount / SAVE_EVERY_KILLS != previousKillCount / SAVE_EVERY_KILLS)
+                        _site->Dirty = true;
 
                     sScourgeInvasion
                         .UpdateShardHud(
                             me,
-                            _progress);
-                }
-                else if (
-                    type ==
-                    DATA_SITE_COMPLETED)
-                {
-                    _progress =
-                        sScourgeInvasion
-                            .LoadShardProgress(
-                                _shardGuid);
-
-                    _lastSavedKillCount =
-                        _progress.KillCount;
-
-                    ResetRepairTracking();
-                    HideShard();
-                    RemoveSiteVisuals();
-
-                    sScourgeInvasion
-                        .UpdateShardHud(
-                            me,
-                            _progress);
+                            _site->Progress);
                 }
             }
 
@@ -2564,6 +2287,14 @@ namespace
                 _updateTimer =
                     IN_MILLISECONDS;
 
+                if (!_site)
+                {
+                    _site = sScourgeInvasion.FindSite(me);
+                    if (!_site)
+                        return;
+                    FindExistingVisuals();
+                }
+
                 uint32 const
                     currentEventCycle =
                         sScourgeInvasion
@@ -2578,96 +2309,18 @@ namespace
                     DeactivateDamagedShard();
                     RemoveSiteVisuals();
 
-                    _progress =
-                        ShardProgress();
-
-                    _lastSavedKillCount = 0;
-
                     ResetRepairTracking();
                 }
 
-                if (!sScourgeInvasion
-                        .IsEventActive() ||
-                    !sScourgeInvasion
-                        .IsZoneSelected(
-                            me->GetZoneId()))
+                if (!sScourgeInvasion.IsEventActive() || !sScourgeInvasion.IsZoneSelected(_site->ZoneId) ||
+                    _site->Progress.Stage == STAGE_COMPLETE || sScourgeInvasion.IsZoneIdleState(_site->ZoneId))
                 {
                     DeactivateSite();
-
-                    sScourgeInvasion
-                        .UpdateShardHud(
-                            me,
-                            _progress);
-
+                    sScourgeInvasion.UpdateShardHud(me, _site->Progress);
                     return;
                 }
 
-                if (_progress.Stage ==
-                    STAGE_COMPLETE)
-                {
-                    DeactivateSite();
-
-                    time_t const now =
-                        std::time(nullptr);
-
-                    /*
-                     * 이전 전역 버전에서 완료된
-                     * cooldown_until = NULL 데이터 호환.
-                     */
-                    if (!_progress.CooldownUntil)
-                    {
-                        _progress.CooldownUntil =
-                            now +
-                            time_t(
-                                INVASION_IDLE_SECONDS);
-
-                        SaveProgress();
-
-                        sScourgeInvasion
-                            .UpdateZoneAfterShardCompletion(
-                                me->GetZoneId(),
-                                _progress.CooldownUntil);
-                    }
-
-                    if (now <
-                        _progress.CooldownUntil)
-                    {
-                        sScourgeInvasion
-                            .UpdateShardHud(
-                                me,
-                                _progress);
-
-                        return;
-                    }
-
-                    _progress =
-                        ShardProgress();
-
-                    _lastSavedKillCount = 0;
-
-                    ResetRepairTracking();
-                    SaveProgress();
-
-                    sScourgeInvasion
-                        .RestartZoneAfterIdle(
-                            me->GetZoneId());
-                }
-
-                if (sScourgeInvasion
-                        .IsZoneIdleState(
-                            me->GetZoneId()))
-                {
-                    DeactivateSite();
-
-                    sScourgeInvasion
-                        .UpdateShardHud(
-                            me,
-                            _progress);
-
-                    return;
-                }
-
-                if (_progress.Stage ==
+                if (_site->Progress.Stage ==
                     STAGE_ACTIVE)
                 {
                     DeactivateDamagedShard();
@@ -2675,7 +2328,7 @@ namespace
                     EnsureSiteVisuals();
                 }
                 else if (
-                    _progress.Stage ==
+                    _site->Progress.Stage ==
                     STAGE_DAMAGED)
                 {
                     HideShard();
@@ -2692,19 +2345,14 @@ namespace
                     SaveRepairProgressIfNeeded(
                         now);
 
-                    if (_progress.CooldownUntil &&
+                    if (_site->Progress.CooldownUntil &&
                         now >=
-                            _progress.CooldownUntil)
+                            _site->Progress.CooldownUntil)
                     {
                         DeactivateDamagedShard();
 
-                        _progress =
-                            ShardProgress();
-
-                        _lastSavedKillCount = 0;
-
+                        _site->Reset();
                         ResetRepairTracking();
-                        SaveProgress();
                         ShowShard();
                         EnsureSiteVisuals();
                     }
@@ -2717,7 +2365,7 @@ namespace
                 sScourgeInvasion
                     .UpdateShardHud(
                         me,
-                        _progress);
+                        _site->Progress);
             }
 
         private:
@@ -2774,17 +2422,14 @@ namespace
 
             void ApplyProgressState()
             {
-                if (!sScourgeInvasion
-                        .IsEventActive() ||
-                    !sScourgeInvasion
-                        .IsZoneSelected(
-                            me->GetZoneId()))
+                if (!sScourgeInvasion.IsEventActive() || !sScourgeInvasion.IsZoneSelected(_site->ZoneId) ||
+                    sScourgeInvasion.IsZoneIdleState(_site->ZoneId))
                 {
                     DeactivateSite();
                     return;
                 }
 
-                if (_progress.Stage ==
+                if (_site->Progress.Stage ==
                     STAGE_ACTIVE)
                 {
                     DeactivateDamagedShard();
@@ -2793,7 +2438,7 @@ namespace
                     return;
                 }
 
-                if (_progress.Stage ==
+                if (_site->Progress.Stage ==
                     STAGE_DAMAGED)
                 {
                     HideShard();
@@ -2803,17 +2448,6 @@ namespace
                 }
 
                 DeactivateSite();
-            }
-
-            void SaveProgress()
-            {
-                _lastSavedKillCount =
-                    _progress.KillCount;
-
-                sScourgeInvasion
-                    .SaveShardProgress(
-                        _shardGuid,
-                        _progress);
             }
 
             void ResetRepairTracking()
@@ -2858,10 +2492,7 @@ namespace
                         time_t(
                             REPAIR_PROGRESS_SAVE_INTERVAL_SECONDS))
                 {
-                    sScourgeInvasion
-                        .SaveShardRepairDeadline(
-                            _shardGuid,
-                            _progress.CooldownUntil);
+                    _site->Dirty = true;
 
                     _lastRepairProgressSave =
                         now;
@@ -2881,12 +2512,12 @@ namespace
                             ENGINEER_COUNT,
                             repairingEngineers));
 
-                if (!_progress.CooldownUntil)
+                if (!_site->Progress.CooldownUntil)
                 {
                     if (!repairingEngineers)
                         return;
 
-                    _progress.CooldownUntil =
+                    _site->Progress.CooldownUntil =
                         now +
                         time_t(
                             ENGINEER_REPAIR_WINDOW_SECONDS);
@@ -2896,7 +2527,7 @@ namespace
                     _repairDelayRemainder = 0;
                     _repairProgressDirty = false;
 
-                    SaveProgress();
+                    _site->Dirty = true;
                     return;
                 }
 
@@ -2951,7 +2582,7 @@ namespace
 
                 if (additionalDelaySeconds)
                 {
-                    _progress.CooldownUntil +=
+                    _site->Progress.CooldownUntil +=
                         additionalDelaySeconds;
 
                     _repairProgressDirty =
@@ -2979,15 +2610,6 @@ namespace
                         necropolis->GetGUID();
                 }
 
-                if (Creature* damagedShard =
-                        me->FindNearestCreature(
-                            NPC_DAMAGED_NECROTIC_SHARD,
-                            3.0f,
-                            true))
-                {
-                    _damagedShardGuid =
-                        damagedShard->GetGUID();
-                }
             }
 
             void ShowShard()
@@ -3125,6 +2747,7 @@ namespace
                         ObjectGuid::Empty;
                 }
 
+                // Rebind a surviving damaged shard on source AI reset.
                 if (Creature* damagedShard =
                         me->FindNearestCreature(
                             NPC_DAMAGED_NECROTIC_SHARD,
@@ -3156,8 +2779,7 @@ namespace
                 }
             }
 
-            uint32 _shardGuid = 0;
-            uint16 _lastSavedKillCount = 0;
+            InvasionSite* _site = nullptr;
             uint32 _updateTimer = 0;
             uint32 _eventCycle = 0;
 
@@ -3170,8 +2792,6 @@ namespace
             ObjectGuid _damagedShardGuid;
             ObjectGuid _summonCircleGuid;
             ObjectGuid _necropolisGuid;
-
-            ShardProgress _progress;
         };
 
         CreatureAI* GetAI(
@@ -3210,7 +2830,6 @@ namespace
                 _sourceShardGuid =
                     ObjectGuid::Empty;
 
-                _engineersSpawned = false;
                 _repairingEngineers = 0;
 
                 _startupTimer =
@@ -3261,8 +2880,10 @@ namespace
                     return;
                 }
 
+                if (_sourceShardGuid == guid)
+                    return;
+
                 _sourceShardGuid = guid;
-                _engineersSpawned = false;
                 _repairingEngineers = 0;
 
                 _startupTimer =
@@ -3329,39 +2950,16 @@ namespace
                     return;
                 }
 
-                uint32 const
-                    sourceShardGuid =
-                        _sourceShardGuid
-                            .GetCounter();
-
-                ShardProgress progress =
-                    sScourgeInvasion
-                        .LoadShardProgress(
-                            sourceShardGuid);
-
-                if (progress.Stage !=
-                    STAGE_DAMAGED)
-                {
+                Creature* source = ObjectAccessor::GetCreature(*me, _sourceShardGuid);
+                InvasionSite* site = sScourgeInvasion.FindSite(source);
+                if (!site || site->Progress.Stage != STAGE_DAMAGED)
                     return;
-                }
 
-                progress.BossCount =
-                    uint8(
-                        std::min<uint32>(
-                            ENGINEER_COUNT,
-                            uint32(
-                                progress.BossCount) +
-                                data));
-
-                sScourgeInvasion
-                    .SaveShardProgress(
-                        sourceShardGuid,
-                        progress);
-
-                if (progress.BossCount >=
-                    ENGINEER_COUNT)
+                source->AI()->SetData(DATA_BOSS_DEFEATED, 1);
+                if (site->Progress.Stage == STAGE_COMPLETE)
                 {
-                    CompleteSite(progress);
+                    GrantSoulRevival();
+                    Deactivate();
                 }
             }
 
@@ -3390,121 +2988,53 @@ namespace
                         *me,
                         _sourceShardGuid);
 
-                if (!sourceShard ||
-                    !sScourgeInvasion
-                        .IsZoneSelected(
-                            sourceShard->GetZoneId()) ||
-                    sScourgeInvasion
-                        .IsZoneIdleState(
-                            sourceShard->GetZoneId()))
+                InvasionSite const* site = sScourgeInvasion.FindSite(sourceShard);
+                if (!site || !sScourgeInvasion.IsZoneSelected(site->ZoneId) ||
+                    sScourgeInvasion.IsZoneIdleState(site->ZoneId) || site->Progress.Stage != STAGE_DAMAGED)
                 {
                     Deactivate();
                     return;
                 }
 
-                ShardProgress const progress =
-                    sScourgeInvasion
-                        .LoadShardProgress(
-                            _sourceShardGuid
-                                .GetCounter());
-
-                if (progress.Stage !=
-                    STAGE_DAMAGED)
-                {
-                    Deactivate();
-                    return;
-                }
-
-                if (!_engineersSpawned)
-                {
-                    SpawnRemainingEngineers(
-                        progress.BossCount);
-                }
+                EnsureEngineers(site->Progress.BossCount);
             }
 
         private:
-            void SpawnRemainingEngineers(
-                uint8 defeatedBosses)
+            uint32 CountLiving(SummonList& summons)
             {
-                uint8 const engineerCount =
-                    defeatedBosses >=
-                            ENGINEER_COUNT
-                        ? 0
-                        : ENGINEER_COUNT -
-                            defeatedBosses;
-
-                for (uint8 index = 0;
-                     index < engineerCount;
-                     ++index)
-                {
-                    float const angle =
-                        TWO_PI *
-                        float(index) /
-                        float(ENGINEER_COUNT);
-
-                    Position const position =
-                        me->GetNearPosition(
-                            6.0f,
-                            angle);
-
-                    me->SummonCreature(
-                        NPC_CULTIST_ENGINEER,
-                        position,
-                        TEMPSUMMON_MANUAL_DESPAWN);
-                }
-
-                _engineersSpawned = true;
+                summons.RemoveNotExisting();
+                uint32 count = 0;
+                for (ObjectGuid const& guid : summons)
+                    if (Creature* summon = ObjectAccessor::GetCreature(*me, guid))
+                        if (summon->IsAlive())
+                            ++count;
+                return count;
             }
 
-            void CompleteSite(
-                ShardProgress& progress)
+            void EnsureEngineers(uint8 defeatedBosses)
             {
-                progress.Stage =
-                    STAGE_COMPLETE;
+                // Each slot is either an engineer, a live shadow, or a confirmed kill.
+                // A failed summon or an evaded shadow must not consume a slot forever.
+                uint32 const occupied = defeatedBosses + CountLiving(_shadowSummons) + CountLiving(_engineerSummons);
+                if (occupied >= ENGINEER_COUNT)
+                    return;
 
-                progress.KillCount =
-                    KILLS_TO_DAMAGE_SHARD;
-
-                progress.BossCount =
-                    ENGINEER_COUNT;
-
-                /*
-                 * 해당 지역만 독립적으로
-                 * 현재 시각부터 30분 정비에 들어간다.
-                 */
-                progress.CooldownUntil =
-                    std::time(nullptr) +
-                    time_t(
-                        INVASION_IDLE_SECONDS);
-
-                sScourgeInvasion
-                    .SaveShardProgress(
-                        _sourceShardGuid
-                            .GetCounter(),
-                        progress);
-
-                if (Creature* sourceShard =
-                        ObjectAccessor::GetCreature(
-                            *me,
-                            _sourceShardGuid))
+                uint32 missing = ENGINEER_COUNT - occupied;
+                for (uint8 index = 0; index < ENGINEER_COUNT && missing; ++index)
                 {
-                    sScourgeInvasion
-                        .GrantCycleReward(
-                            sourceShard);
+                    Position const position = me->GetNearPosition(6.0f, TWO_PI * index / ENGINEER_COUNT);
+                    bool taken = false;
+                    for (ObjectGuid const& guid : _engineerSummons)
+                        if (Creature* engineer = ObjectAccessor::GetCreature(*me, guid))
+                            if (engineer->IsAlive() && engineer->GetExactDist2d(&position) < 2.0f)
+                            {
+                                taken = true;
+                                break;
+                            }
 
-                    sourceShard->AI()->SetData(
-                        DATA_SITE_COMPLETED,
-                        1);
+                    if (!taken && me->SummonCreature(NPC_CULTIST_ENGINEER, position, TEMPSUMMON_MANUAL_DESPAWN))
+                        --missing;
                 }
-
-                GrantSoulRevival();
-
-                sScourgeInvasion
-                    .UpdateZoneAfterShardCompletion(
-                        me->GetZoneId(),
-                        progress.CooldownUntil);
-
-                Deactivate();
             }
 
             void Deactivate()
@@ -3512,7 +3042,6 @@ namespace
                 _sourceShardGuid =
                     ObjectGuid::Empty;
 
-                _engineersSpawned = false;
                 _repairingEngineers = 0;
 
                 _engineerSummons.DespawnAll();
@@ -3559,7 +3088,6 @@ namespace
             SummonList _engineerSummons;
             SummonList _shadowSummons;
 
-            bool _engineersSpawned = false;
             uint8 _repairingEngineers = 0;
             uint32 _startupTimer = 0;
         };
@@ -3735,43 +3263,20 @@ namespace
                     return true;
                 }
 
-                if (!FindDamagedShard() ||
-                    !player->HasItemCount(
-                        ITEM_NECROTIC_RUNE,
-                        ENGINEER_RUNE_COST))
-                {
+                Creature* damagedShard = FindDamagedShard();
+                if (!damagedShard || !player->HasItemCount(ITEM_NECROTIC_RUNE, ENGINEER_RUNE_COST))
                     return true;
-                }
 
-                player->DestroyItemCount(
-                    ITEM_NECROTIC_RUNE,
-                    ENGINEER_RUNE_COST,
-                    true);
+                Creature* shadow = me->SummonCreature(NPC_SHADOW_OF_DOOM, me->GetPosition(),
+                    TEMPSUMMON_TIMED_DESPAWN_OUT_OF_COMBAT, Milliseconds(SHADOW_DESPAWN_DURATION));
+                if (!shadow)
+                    return true;
 
                 _disrupted = true;
-
+                player->DestroyItemCount(ITEM_NECROTIC_RUNE, ENGINEER_RUNE_COST, true);
                 StopRepairChannel();
-
-                if (Creature* shadow =
-                        me->SummonCreature(
-                            NPC_SHADOW_OF_DOOM,
-                            me->GetPosition(),
-                            TEMPSUMMON_TIMED_DESPAWN_OUT_OF_COMBAT,
-                            Milliseconds(
-                                SHADOW_DESPAWN_DURATION)))
-                {
-                    if (Creature* damagedShard =
-                            FindDamagedShard())
-                    {
-                        shadow->AI()->SetGUID(
-                            damagedShard->GetGUID(),
-                            DATA_SHADOW_DAMAGED_SHARD_GUID);
-
-                        damagedShard->AI()->SetGUID(
-                            shadow->GetGUID(),
-                            DATA_SHADOW_SUMMONED);
-                    }
-                }
+                shadow->AI()->SetGUID(damagedShard->GetGUID(), DATA_SHADOW_DAMAGED_SHARD_GUID);
+                damagedShard->AI()->SetGUID(shadow->GetGUID(), DATA_SHADOW_SUMMONED);
 
                 me->DespawnOrUnsummon();
 
