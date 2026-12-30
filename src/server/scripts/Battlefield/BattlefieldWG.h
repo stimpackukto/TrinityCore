@@ -417,6 +417,8 @@ class BattlefieldWG : public Battlefield
 		void RemoveWorkshopCapturePoints();
 
     protected:
+        void ProcessWGResurrectQueue(TeamId teamId, bool resurrect);
+
         bool m_isRelicInteractible;
 
         WorkshopVect Workshops;
