@@ -180,6 +180,7 @@ class BfGraveyardWG : public BfGraveyard
         void AddPlayer(ObjectGuid playerGuid) override;
         void RemovePlayer(ObjectGuid playerGuid) override;
         void Resurrect() override;
+        ObjectGuid GetWGSpiritGuide(TeamId team) const { return m_SpiritGuide[team]; }
 
         void SetTextId(uint32 textId) { m_GossipTextId = textId; }
         uint32 GetTextId() const { return m_GossipTextId; }
@@ -402,10 +403,12 @@ class BattlefieldWG : public Battlefield
 
         uint32 GetData(uint32 data) const override;
 
-		void AddPlayerToWGResurrectQueue(ObjectGuid playerGuid);
+        void AddPlayerToResurrectQueue(ObjectGuid npcGuid, ObjectGuid playerGuid) override;
+        void RemovePlayerFromResurrectQueue(ObjectGuid playerGuid) override;
+        void AddPlayerToWGResurrectQueue(ObjectGuid playerGuid);
         void RemovePlayerFromWGResurrectQueue(ObjectGuid playerGuid);
         void ResurrectWGTeamQueue(TeamId teamId);
-        void ClearWGResurrectQueue();
+        void QueueWGGraveyardGhosts(TeamId teamId);
 
 		void ApplyWintergraspControlPhase(Player* player);
 		void ApplyWintergraspControlPhaseToAll();
@@ -428,6 +431,7 @@ class BattlefieldWG : public Battlefield
 
         GuidUnorderedSet m_vehicles[PVP_TEAMS_COUNT];
 		GuidUnorderedSet m_WGResurrectQueue[PVP_TEAMS_COUNT];
+        GuidUnorderedSet m_WGResurrectCancelled;
         GuidVector CanonList;
 		GuidVector TrashMobList;
 

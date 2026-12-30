@@ -2188,6 +2188,13 @@ bool BattlefieldWG::SetupBattlefield()
 
 bool BattlefieldWG::Update(uint32 diff)
 {
+    // Register arrivals before the base update can fire this tick's wave.
+    if (IsWarTime())
+    {
+        QueueWGGraveyardGhosts(TEAM_ALLIANCE);
+        QueueWGGraveyardGhosts(TEAM_HORDE);
+    }
+
     bool m_return = Battlefield::Update(diff);
 
     // Workshop control is updated by the base update. Recheck waiting ghosts
@@ -2421,7 +2428,9 @@ void BattlefieldWG::OnBattleEnd(bool endByTimer)
     m_tenacityTeam = TEAM_NEUTRAL;
     m_tenacityStack = 0;
 
-	ClearWGResurrectQueue();
+    // The battlefield timer continues between battles. Let already queued
+    // ghosts finish on the next wave after graveyard ownership settles.
+    m_WGResurrectCancelled.clear();
 	RemoveSingleEliteDemolisher();
 	RemoveWintergraspDefenderWorkshopMines(this);
 	RemoveWintergraspWorkshopBanners(this);
@@ -3338,6 +3347,48 @@ void BfGraveyardWG::Resurrect()
     static_cast<BattlefieldWG*>(m_Bf)->ResurrectWGTeamQueue(teamId);
 }
 
+void BattlefieldWG::QueueWGGraveyardGhosts(TeamId teamId)
+{
+    GuidUnorderedSet const participants = m_PlayersInWar[teamId];
+    for (ObjectGuid const& guid : participants)
+    {
+        Player* player = ObjectAccessor::FindPlayer(guid);
+        if (!IsWGResurrectionGhost(player, teamId, GetZoneId()))
+        {
+            m_WGResurrectCancelled.erase(guid);
+            continue;
+        }
+
+        if (player->IsBeingTeleported() || m_WGResurrectQueue[teamId].count(guid) ||
+            m_WGResurrectCancelled.count(guid))
+            continue;
+
+        // Also register a ghost whose destination changed hands in transit.
+        // ProcessWGResurrectQueue will relocate it before allowing a revive.
+        if (FindWGGraveyardAtGhost(this, player))
+            AddPlayerToWGResurrectQueue(guid);
+    }
+}
+
+void BattlefieldWG::AddPlayerToResurrectQueue(ObjectGuid npcGuid, ObjectGuid playerGuid)
+{
+    Player* player = ObjectAccessor::FindPlayer(playerGuid);
+    if (!player || player->IsBeingTeleported() || !IsWGResurrectionGhost(player, player->GetTeamId(), GetZoneId()))
+        return;
+
+    TeamId team = player->GetTeamId();
+    if (team != TEAM_ALLIANCE && team != TEAM_HORDE)
+        return;
+
+    BfGraveyard* graveyard = FindWGGraveyardAtGhost(this, player);
+    if (!graveyard || graveyard->GetControlTeamId() != team || !GetCreature(npcGuid) ||
+        static_cast<BfGraveyardWG*>(graveyard)->GetWGSpiritGuide(team) != npcGuid)
+        return;
+
+    // Only the friendly guide is required for an explicit request.
+    AddPlayerToWGResurrectQueue(playerGuid);
+}
+
 void BattlefieldWG::AddPlayerToWGResurrectQueue(ObjectGuid playerGuid)
 {
     Player* player = ObjectAccessor::FindPlayer(playerGuid);
@@ -3345,23 +3396,46 @@ void BattlefieldWG::AddPlayerToWGResurrectQueue(ObjectGuid playerGuid)
         return;
 
     TeamId teamId = player->GetTeamId();
-
-    if (teamId != TEAM_ALLIANCE && teamId != TEAM_HORDE)
+    if ((teamId != TEAM_ALLIANCE && teamId != TEAM_HORDE) ||
+        !IsWGResurrectionGhost(player, teamId, GetZoneId()))
         return;
 
-    if (!IsWGResurrectionGhost(player, teamId, GetZoneId()))
+    m_WGResurrectCancelled.erase(playerGuid);
+    if (!m_WGResurrectQueue[teamId].insert(playerGuid).second)
+        return;
+
+    player->CastSpell(player, SPELL_WAITING_FOR_RESURRECT, true);
+    if (BfGraveyard* graveyard = FindWGGraveyardAtGhost(this, player))
+    {
+        ObjectGuid guide = static_cast<BfGraveyardWG*>(graveyard)->GetWGSpiritGuide(teamId);
+        if (graveyard->GetControlTeamId() == teamId && GetCreature(guide))
+            SendAreaSpiritHealerQueryOpcode(player, guide);
+    }
+    TC_LOG_DEBUG("bg.battlefield", "WG resurrection queued: player={}, team={}", playerGuid.ToString(), uint32(teamId));
+}
+
+void BattlefieldWG::RemovePlayerFromResurrectQueue(ObjectGuid playerGuid)
+{
+    // Called by the waiting aura removal hook. Internal cleanup erases the
+    // entry before removing the aura, so it cannot trigger an opt-out.
+    if (!m_WGResurrectQueue[TEAM_ALLIANCE].count(playerGuid) && !m_WGResurrectQueue[TEAM_HORDE].count(playerGuid))
         return;
 
     m_WGResurrectQueue[TEAM_ALLIANCE].erase(playerGuid);
     m_WGResurrectQueue[TEAM_HORDE].erase(playerGuid);
-
-    m_WGResurrectQueue[teamId].insert(playerGuid);
+    if (Player* player = ObjectAccessor::FindPlayer(playerGuid))
+        if (IsWarTime() && IsWGResurrectionGhost(player, player->GetTeamId(), GetZoneId()))
+            m_WGResurrectCancelled.insert(playerGuid);
 }
 
 void BattlefieldWG::RemovePlayerFromWGResurrectQueue(ObjectGuid playerGuid)
 {
-    m_WGResurrectQueue[TEAM_ALLIANCE].erase(playerGuid);
-    m_WGResurrectQueue[TEAM_HORDE].erase(playerGuid);
+    m_WGResurrectCancelled.erase(playerGuid);
+    bool removed = m_WGResurrectQueue[TEAM_ALLIANCE].erase(playerGuid) != 0;
+    removed = m_WGResurrectQueue[TEAM_HORDE].erase(playerGuid) != 0 || removed;
+    if (removed)
+        if (Player* player = ObjectAccessor::FindPlayer(playerGuid))
+            player->RemoveAurasDueToSpell(SPELL_WAITING_FOR_RESURRECT);
 }
 
 void BattlefieldWG::ResurrectWGTeamQueue(TeamId teamId)
@@ -3386,7 +3460,7 @@ void BattlefieldWG::ProcessWGResurrectQueue(TeamId teamId, bool resurrect)
         Player* player = ObjectAccessor::FindPlayer(guid);
         if (!IsWGResurrectionGhost(player, teamId, GetZoneId()))
         {
-            queue.erase(guid);
+            RemovePlayerFromWGResurrectQueue(guid);
             continue;
         }
 
@@ -3409,17 +3483,19 @@ void BattlefieldWG::ProcessWGResurrectQueue(TeamId teamId, bool resurrect)
         if (!resurrect)
             continue;
 
-        queue.erase(guid);
+        RemovePlayerFromWGResurrectQueue(guid);
+        player->CastSpell(player, SPELL_RESURRECTION_VISUAL, true);
         player->ResurrectPlayer(1.0f);
+        if (!player->IsAlive())
+        {
+            TC_LOG_WARN("bg.battlefield", "WG resurrection failed: player={}, graveyard={}", guid.ToString(), graveyard->GetGraveyardId());
+            continue;
+        }
+
+        TC_LOG_DEBUG("bg.battlefield", "WG resurrection complete: player={}, graveyard={}", guid.ToString(), graveyard->GetGraveyardId());
         player->CastSpell(player, SPELL_SPIRITUAL_IMMUNITY, true);
         player->SpawnCorpseBones();
     }
-}
-
-void BattlefieldWG::ClearWGResurrectQueue()
-{
-    m_WGResurrectQueue[TEAM_ALLIANCE].clear();
-    m_WGResurrectQueue[TEAM_HORDE].clear();
 }
 
 BfWGGameObjectBuilding::BfWGGameObjectBuilding(BattlefieldWG* wg, WintergraspGameObjectBuildingType type, uint32 worldState)
