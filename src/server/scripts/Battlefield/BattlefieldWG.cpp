@@ -31,6 +31,8 @@
 #include "GameTime.h"
 #include "Log.h"
 #include "MapManager.h"
+#include "MoveSplineInit.h"
+#include "PathGenerator.h"
 #include "MiscPackets.h"
 #include "ObjectAccessor.h"
 #include "ObjectMgr.h"
@@ -4590,6 +4592,15 @@ public:
         float LastPathCheckX = 0.0f;
         float LastPathCheckY = 0.0f;
         float LastPathCheckZ = 0.0f;
+        Position PathGoal;
+        uint32 PathRetryTimer = 0;
+        uint32 PathFailureCount = 0;
+        uint32 PathMoveId = 0x57000000; // Reserved AI spline ids, separate from spell movement ids.
+        float PathStartDistance = 0.0f;
+        bool WorkshopAssigned = false;
+        static constexpr float PathArrivalTolerance = 3.0f;
+        static constexpr uint32 PathCheckInterval = 5 * IN_MILLISECONDS;
+        static constexpr uint32 PathBackoffInterval = 15 * IN_MILLISECONDS;
 
         // ------------------------------------------------------------
         // 어느 정비창에서 나온 공성전차인지 저장
@@ -4602,6 +4613,14 @@ public:
         bool FixedStructureStageActive = false;
         uint8 FixedStructureEntryIndex = 0;
         uint32 ActiveFixedStructureStagePathPoint = 0;
+        uint32 StructureRetryTimer = 0;
+        uint32 LastStructureHealth = 0;
+        uint8 StructureNoDamageCount = 0;
+        bool StructureAttackAttempted = false;
+        uint32 ChaseTimeout = 0;
+        bool StructureRecoveryMoving = false;
+        uint32 StructureMoveTimeout = 0;
+        uint32 StructureRecoveryAttempt = 0;
 
         uint32 FinishedFixedStructureStagePathPoints[8] = {};
         uint8 FinishedFixedStructureStageCount = 0;
@@ -4630,7 +4649,10 @@ public:
             if (type != WG_ELITE_DEMOLISHER_DATA_WORKSHOP_ID)
                 return;
 
+            if (!WorkshopAssigned || WorkshopId != uint8(data))
+                CurrentPath = nullptr;
             WorkshopId = uint8(data);
+            WorkshopAssigned = true;
         }
 
         // ------------------------------------------------------------
@@ -4976,15 +4998,8 @@ public:
         // ------------------------------------------------------------
         GameObject* FindFixedStructureObject(uint32 entry)
         {
-            if (!entry)
-                return nullptr;
-
-            GameObject* go = me->FindNearestGameObject(entry, WG_ELITE_DEMOLISHER_FIXED_OBJECT_FIND_RANGE);
-
-            if (!CanAttackGameObject(go))
-                return nullptr;
-
-            return go;
+            // Missing and destroyed are distinct states.
+            return entry ? me->FindNearestGameObject(entry, WG_ELITE_DEMOLISHER_FIXED_OBJECT_FIND_RANGE) : nullptr;
         }
 
         // ------------------------------------------------------------
@@ -5052,10 +5067,13 @@ public:
             CurrentTargetType = WG_ELITE_TARGET_NONE;
 
             ResetUnitCastFailCount();
+            ChaseTimeout = 0;
+            ++PathMoveId;
 
             me->AttackStop();
             me->SetTarget(ObjectGuid::Empty);
             me->GetMotionMaster()->Clear();
+            me->StopMoving();
 
             IsMovingPath = false;
         }
@@ -5068,6 +5086,11 @@ public:
             FixedStructureStageActive = false;
             FixedStructureEntryIndex = 0;
             ActiveFixedStructureStagePathPoint = 0;
+            StructureRetryTimer = 0;
+            StructureRecoveryMoving = false;
+            StructureRecoveryAttempt = 0;
+            StructureAttackAttempted = false;
+            StructureNoDamageCount = 0;
             CurrentGameObjectTargetGuid = ObjectGuid::Empty;
 
             if (CurrentTargetType == WG_ELITE_TARGET_GAMEOBJECT)
@@ -5083,72 +5106,165 @@ public:
         // ------------------------------------------------------------
         // 현재 CurrentPathPoint 좌표로 이동
         // ------------------------------------------------------------
+        float DistanceToPathGoal() const
+        {
+            return me->GetExactDist(PathGoal.GetPositionX(), PathGoal.GetPositionY(), PathGoal.GetPositionZ());
+        }
+
+        // Use the calculated path itself. MovePoint otherwise falls back to
+        // an unchecked straight spline on pathfinding failure.
+        bool LaunchSiegePath(float x, float y, float z, bool routeLeg, bool straight = false)
+        {
+            PathGenerator path(me);
+            path.SetUseStraightPath(straight);
+            if (!path.CalculatePath(x, y, z))
+                return false;
+
+            PathType type = path.GetPathType();
+            if (!(type & (PATHFIND_NORMAL | PATHFIND_INCOMPLETE)) ||
+                (type & (PATHFIND_NOPATH | PATHFIND_NOT_USING_PATH | PATHFIND_SHORTCUT | PATHFIND_SHORT | PATHFIND_FARFROMPOLY_START)) ||
+                path.GetPath().size() < 2)
+                return false;
+
+            G3D::Vector3 const& end = path.GetActualEndPosition();
+            if (me->GetExactDist(end.x, end.y, end.z) < 0.5f)
+                return false;
+
+            if (routeLeg)
+            {
+                float remaining = PathGoal.GetExactDist(end.x, end.y, end.z);
+                if (remaining > PathArrivalTolerance && remaining >= DistanceToPathGoal() - 0.5f)
+                    return false;
+            }
+            else if (type & (PATHFIND_INCOMPLETE | PATHFIND_FARFROMPOLY_END))
+                return false;
+
+            me->GetMotionMaster()->LaunchMoveSpline(
+                [points = path.GetPath()](Movement::MoveSplineInit& init)
+                {
+                    init.MovebyPath(points);
+                    init.SetWalk(false);
+                }, ++PathMoveId);
+            return true;
+        }
+
+        void SchedulePathRetry(char const* reason)
+        {
+            IsMovingPath = false;
+            me->GetMotionMaster()->Clear();
+            me->StopMoving();
+            if (PathFailureCount < 1000000)
+                ++PathFailureCount;
+            PathRetryTimer = PathFailureCount >= 3 ? PathBackoffInterval : 2 * IN_MILLISECONDS;
+            if (PathFailureCount == 1 || PathFailureCount % 5 == 0)
+                TC_LOG_WARN("bg.battlefield", "WG siege path retry: guid={}, workshop={}, point={}, attempts={}, reason={}, from=({},{},{}), goal=({},{},{})",
+                    me->GetGUID().ToString(), uint32(WorkshopId), CurrentPathPoint, PathFailureCount, reason,
+                    me->GetPositionX(), me->GetPositionY(), me->GetPositionZ(),
+                    PathGoal.GetPositionX(), PathGoal.GetPositionY(), PathGoal.GetPositionZ());
+        }
+
+        void CompletePathPoint()
+        {
+            IsMovingPath = false;
+            PathFailureCount = 0;
+            PathRetryTimer = 0;
+            me->SetFacingTo(CurrentPath->Points[CurrentPathPoint].GetOrientation());
+
+            if (TryStartFixedStructureStage(CurrentPathPoint))
+                return;
+
+            ++CurrentPathPoint;
+            PathFinished = CurrentPathPoint >= CurrentPath->PointCount;
+        }
+
         void MoveToCurrentPathPoint()
-		{
-			if (PathFinished)
-				return;
+        {
+            if (PathFinished || FixedStructureStageActive || !WorkshopAssigned ||
+                me->HasUnitState(UNIT_STATE_NOT_MOVE) || me->IsMovementPreventedByCasting())
+                return;
 
-			if (!CurrentPath || !CurrentPath->Points || !CurrentPath->PointCount)
-			{
-				PathFinished = true;
-				IsMovingPath = false;
-				return;
-			}
+            if (!CurrentPath || CurrentPathPoint >= CurrentPath->PointCount)
+            {
+                PathFinished = true;
+                IsMovingPath = false;
+                return;
+            }
 
-			if (CurrentPathPoint >= CurrentPath->PointCount)
-			{
-				PathFinished = true;
-				IsMovingPath = false;
-				return;
-			}
+            Position const& pos = CurrentPath->Points[CurrentPathPoint];
+            float x = pos.GetPositionX(), y = pos.GetPositionY(), z = pos.GetPositionZ();
+            me->UpdateGroundPositionZ(x, y, z);
+            PathGoal.Relocate(x, y, z, pos.GetOrientation());
 
-			Position const& pos = CurrentPath->Points[CurrentPathPoint];
+            if (DistanceToPathGoal() <= PathArrivalTolerance)
+            {
+                CompletePathPoint();
+                return;
+            }
 
-			float moveX = pos.GetPositionX();
-			float moveY = pos.GetPositionY();
-			float moveZ = pos.GetPositionZ();
+            me->AttackStop();
+            me->SetTarget(ObjectGuid::Empty);
+            me->GetMotionMaster()->Clear();
+            me->StopMoving();
 
-			// 웨이포인트 Z를 그대로 쓰지 않고 현재 지형 높이로 보정한다.
-			// 공성차가 공중을 직선 이동하는 문제 방지.
-			me->UpdateGroundPositionZ(moveX, moveY, moveZ);
+            bool launched = LaunchSiegePath(x, y, z, true) || LaunchSiegePath(x, y, z, true, true);
+            if (!launched)
+            {
+                // Try shorter forward/lateral navmesh legs without skipping
+                // the original waypoint or its wall stage.
+                float dx = x - me->GetPositionX(), dy = y - me->GetPositionY();
+                float distance = std::sqrt(dx * dx + dy * dy);
+                if (distance > PathArrivalTolerance)
+                {
+                    float step = std::min(40.0f, distance * 0.5f);
+                    float ux = dx / distance, uy = dy / distance;
+                    for (float offset : { 0.0f, 10.0f, -10.0f, 20.0f, -20.0f })
+                    {
+                        float tx = me->GetPositionX() + ux * step - uy * offset;
+                        float ty = me->GetPositionY() + uy * step + ux * offset;
+                        float tz = me->GetPositionZ() + (z - me->GetPositionZ()) * step / distance;
+                        me->UpdateGroundPositionZ(tx, ty, tz);
+                        if (LaunchSiegePath(tx, ty, tz, true))
+                        {
+                            launched = true;
+                            break;
+                        }
+                    }
+                }
+            }
 
-			IsMovingPath = true;
-            PathMoveCheckTimer = 5 * IN_MILLISECONDS;
+            if (!launched)
+            {
+                SchedulePathRetry("no usable navmesh route");
+                return;
+            }
+
+            IsMovingPath = true;
+            PathMoveCheckTimer = PathCheckInterval;
+            PathStartDistance = DistanceToPathGoal();
             LastPathCheckX = me->GetPositionX();
             LastPathCheckY = me->GetPositionY();
             LastPathCheckZ = me->GetPositionZ();
-
-			me->AttackStop();
-			me->SetTarget(ObjectGuid::Empty);
-			me->GetMotionMaster()->Clear();
-
-			me->GetMotionMaster()->MovePoint(
-				CurrentPathPoint,
-				moveX,
-				moveY,
-				moveZ
-			);
-		}
-
-        // ------------------------------------------------------------
-        // 이동 재개
-        // ------------------------------------------------------------
-        void ResumePath()
-        {
-            if (PathFinished)
-                return;
-
-            if (IsMovingPath)
-                return;
-
-            MoveToCurrentPathPoint();
         }
 
-        // Retry the same waypoint if movement is lost or stalls; never skip a wall stage.
+        void ResumePath()
+        {
+            if (!PathFinished && !IsMovingPath && !FixedStructureStageActive && !PathRetryTimer)
+                MoveToCurrentPathPoint();
+        }
+
         void CheckPathProgress(uint32 diff)
         {
             if (!IsMovingPath || PathFinished)
                 return;
+
+            if (me->HasUnitState(UNIT_STATE_NOT_MOVE) || me->IsMovementPreventedByCasting())
+            {
+                IsMovingPath = false;
+                me->GetMotionMaster()->Clear();
+                me->StopMoving();
+                PathRetryTimer = 1000;
+                return;
+            }
 
             if (PathMoveCheckTimer > diff)
             {
@@ -5156,14 +5272,14 @@ public:
                 return;
             }
 
-            PathMoveCheckTimer = 5 * IN_MILLISECONDS;
+            PathMoveCheckTimer = PathCheckInterval;
             float dx = me->GetPositionX() - LastPathCheckX;
             float dy = me->GetPositionY() - LastPathCheckY;
             float dz = me->GetPositionZ() - LastPathCheckZ;
-            if (me->GetMotionMaster()->GetCurrentMovementGeneratorType() != POINT_MOTION_TYPE ||
+            if (me->GetMotionMaster()->GetCurrentMovementGeneratorType() != EFFECT_MOTION_TYPE ||
                 dx * dx + dy * dy + dz * dz < 0.25f)
             {
-                MoveToCurrentPathPoint();
+                SchedulePathRetry("movement lost or stalled");
                 return;
             }
 
@@ -5183,9 +5299,12 @@ public:
             CurrentTargetGuid = ObjectGuid::Empty;
             CurrentGameObjectTargetGuid = target->GetGUID();
             CurrentTargetType = WG_ELITE_TARGET_GAMEOBJECT;
+            StructureAttackAttempted = false;
+            StructureNoDamageCount = 0;
 
             me->AttackStop();
             me->GetMotionMaster()->Clear();
+            me->StopMoving();
             FaceObject(target);
 
             IsMovingPath = false;
@@ -5211,20 +5330,29 @@ public:
             while (FixedStructureEntryIndex < 8)
             {
                 uint32 entry = stage->Entries[FixedStructureEntryIndex];
-
-                if (entry == 0)
+                if (!entry)
                     return false;
 
-                if (GameObject* go = FindFixedStructureObject(entry))
+                GameObject* go = FindFixedStructureObject(entry);
+                if (go && go->IsInWorld() && go->IsDestructibleBuilding() &&
+                    go->GetDestructibleState() == GO_DESTRUCTIBLE_DESTROYED)
+                {
+                    ++FixedStructureEntryIndex;
+                    continue;
+                }
+
+                if (CanAttackGameObject(go))
                 {
                     SetGameObjectTarget(go);
-                    FixedStructureStageActive = true;
                     return true;
                 }
 
-                ++FixedStructureEntryIndex;
+                // Unavailable/out of range is not a destroyed wall.
+                StructureRetryTimer = PathBackoffInterval;
+                TC_LOG_WARN("bg.battlefield", "WG siege wall unavailable: guid={}, workshop={}, point={}, entry={}",
+                    me->GetGUID().ToString(), uint32(WorkshopId), CurrentPathPoint, entry);
+                return true;
             }
-
             return false;
         }
 
@@ -5246,7 +5374,7 @@ public:
                 return;
             }
 
-            MoveToCurrentPathPoint();
+            PathRetryTimer = 0;
         }
 
         // ------------------------------------------------------------
@@ -5301,35 +5429,27 @@ public:
         // ------------------------------------------------------------
         void MovementInform(uint32 type, uint32 id) override
         {
-            if (type != POINT_MOTION_TYPE)
+            if (type != EFFECT_MOTION_TYPE || id != PathMoveId)
                 return;
-
-            if (!CurrentPath || !CurrentPath->Points || !CurrentPath->PointCount)
-                return;
-
-            if (id != CurrentPathPoint)
-                return;
-
-            if (CurrentPathPoint < CurrentPath->PointCount)
+            if (StructureRecoveryMoving)
             {
-                Position const& pos = CurrentPath->Points[CurrentPathPoint];
-                me->SetFacingTo(pos.GetOrientation());
+                StructureRecoveryMoving = false;
+                StructureRetryTimer = 1000;
+                return;
             }
+            if (!IsMovingPath || PathFinished || !CurrentPath || CurrentPathPoint >= CurrentPath->PointCount)
+                return;
 
             IsMovingPath = false;
-
-            if (TryStartFixedStructureStage(CurrentPathPoint))
-                return;
-
-            ++CurrentPathPoint;
-
-            if (CurrentPathPoint >= CurrentPath->PointCount)
+            if (DistanceToPathGoal() <= PathArrivalTolerance)
+                CompletePathPoint();
+            else if (DistanceToPathGoal() < PathStartDistance - 0.5f)
             {
-                PathFinished = true;
-                return;
+                PathFailureCount = 0;
+                PathRetryTimer = 1; // Continue the same leg, never skip a wall.
             }
-
-            MoveToCurrentPathPoint();
+            else
+                SchedulePathRetry("spline finished before waypoint");
         }
 
         // ------------------------------------------------------------
@@ -5341,44 +5461,38 @@ public:
             SearchTimer = WG_ELITE_DEMOLISHER_SEARCH_TIMER;
             RangedSpellTimer = 1000;
             MeleeSpellTimer = 1000;
-
-            CurrentTargetGuid = ObjectGuid::Empty;
-            CurrentGameObjectTargetGuid = ObjectGuid::Empty;
-            CurrentTargetType = WG_ELITE_TARGET_NONE;
-
-            FixedStructureStageActive = false;
-            FixedStructureEntryIndex = 0;
-            ActiveFixedStructureStagePathPoint = 0;
-
-            FinishedFixedStructureStageCount = 0;
-            for (uint8 i = 0; i < 8; ++i)
-                FinishedFixedStructureStagePathPoints[i] = 0;
-
-            IgnoredUnitTargets.clear();
-            CurrentUnitCastFailCount = 0;
-
-            CurrentPathPoint = 0;
-            IsMovingPath = false;
-            PathFinished = false;
-
-            CurrentPath = GetEliteDemolisherPathByWorkshopId(WorkshopId);
-
+            ClearCurrentTarget();
             me->SetReactState(REACT_PASSIVE);
             me->SetWalk(false);
-            me->AttackStop();
-            me->SetTarget(ObjectGuid::Empty);
-            me->GetMotionMaster()->Clear();
+            me->StopMoving();
+            StructureRecoveryMoving = false;
+            StructureRetryTimer = 0;
+            StructureAttackAttempted = false;
+            StructureNoDamageCount = 0;
 
-            if (!CurrentPath || !CurrentPath->Points || CurrentPath->PointCount < 2)
-            {
-                PathFinished = true;
-                IsMovingPath = false;
+            // The workshop is assigned after the creature's first Reset().
+            if (!WorkshopAssigned)
                 return;
+
+            WGEliteDemolisherPathData const* path = GetEliteDemolisherPathByWorkshopId(WorkshopId);
+            if (CurrentPath != path)
+            {
+                CurrentPath = path;
+                ClearFixedStructureStage();
+                FinishedFixedStructureStageCount = 0;
+                IgnoredUnitTargets.clear();
+                CurrentPathPoint = 1;
+                PathFinished = !CurrentPath || !CurrentPath->Points || CurrentPath->PointCount < 2;
+                PathFailureCount = 0;
+                PathRetryTimer = 0;
             }
+            // Combat reset retains the current waypoint and any active wall.
+        }
 
-            CurrentPathPoint = 1;
-
-            MoveToCurrentPathPoint();
+        void EnterEvadeMode(EvadeReason why) override
+        {
+            if (_EnterEvadeMode(why))
+                Reset(); // Do not return a siege NPC to the workshop/home.
         }
 
         // ------------------------------------------------------------
@@ -5400,6 +5514,8 @@ public:
 
             IgnoredUnitTargets.clear();
             CurrentUnitCastFailCount = 0;
+            CurrentPath = nullptr;
+            StructureRecoveryMoving = false;
         }
 
         // ------------------------------------------------------------
@@ -5414,33 +5530,19 @@ public:
                 return;
 
             ResetUnitCastFailCount();
-
+            ChaseTimeout = 0;
             CurrentTargetGuid = target->GetGUID();
             CurrentGameObjectTargetGuid = ObjectGuid::Empty;
             CurrentTargetType = WG_ELITE_TARGET_UNIT;
 
-
             me->SetReactState(REACT_PASSIVE);
             me->SetInCombatWith(target);
             target->SetInCombatWith(me);
-
-            FaceTarget(target);
-
             me->AttackStop();
+            me->GetMotionMaster()->Clear();
+            me->StopMoving();
             IsMovingPath = false;
-
-            float distance = me->GetDistance(target);
-
-            if (distance < float(WG_ELITE_DEMOLISHER_RANGED_MIN_RANGE) &&
-                distance > float(WG_ELITE_DEMOLISHER_MELEE_RANGE))
-            {
-                me->GetMotionMaster()->Clear();
-                me->GetMotionMaster()->MoveChase(target);
-            }
-            else
-            {
-                me->GetMotionMaster()->Clear();
-            }
+            FaceTarget(target);
         }
 
         // ------------------------------------------------------------
@@ -5517,47 +5619,87 @@ public:
         // 성벽 오브젝트 공격 업데이트
         // 성벽 공격 중에는 유닛/유저를 보더라도 성벽을 먼저 처리한다.
         // ------------------------------------------------------------
+        void RecoverStructureAttack(GameObject* target)
+        {
+            TC_LOG_WARN("bg.battlefield", "WG siege wall took no damage: guid={}, workshop={}, point={}, entry={}, health={}",
+                me->GetGUID().ToString(), uint32(WorkshopId), CurrentPathPoint, target->GetEntry(),
+                target->GetGOValue()->Building.Health);
+
+            ClearCurrentTarget();
+            me->StopMoving();
+            StructureRetryTimer = PathBackoffInterval;
+            StructureAttackAttempted = false;
+            StructureNoDamageCount = 0;
+
+            if (me->HasUnitState(UNIT_STATE_NOT_MOVE) || me->IsMovementPreventedByCasting())
+                return;
+
+            // Search alternate firing positions close to the original stage,
+            // not beyond the wall. Never teleport or bypass a wall.
+            float angle = std::atan2(target->GetPositionY() - PathGoal.GetPositionY(),
+                target->GetPositionX() - PathGoal.GetPositionX());
+            float ux = std::cos(angle), uy = std::sin(angle);
+            for (uint32 i = 0; i < 4; ++i)
+            {
+                uint32 attempt = StructureRecoveryAttempt++ % 4;
+                float sideways = (attempt % 2 ? -1.0f : 1.0f) * (attempt < 2 ? 8.0f : 16.0f);
+                float x = PathGoal.GetPositionX() + ux * 6.0f - uy * sideways;
+                float y = PathGoal.GetPositionY() + uy * 6.0f + ux * sideways;
+                float z = PathGoal.GetPositionZ();
+                me->UpdateGroundPositionZ(x, y, z);
+                if (LaunchSiegePath(x, y, z, false))
+                {
+                    StructureRecoveryMoving = true;
+                    StructureMoveTimeout = 10 * IN_MILLISECONDS;
+                    return;
+                }
+            }
+        }
+
         bool UpdateGameObjectTarget(uint32 diff)
         {
             GameObject* target = GetCurrentGameObjectTarget();
-
             if (!CanAttackGameObject(target))
             {
-                CurrentGameObjectTargetGuid = ObjectGuid::Empty;
-                CurrentTargetType = WG_ELITE_TARGET_NONE;
-
+                ClearCurrentTarget();
                 if (FixedStructureStageActive)
                 {
-                    ++FixedStructureEntryIndex;
-
-                    if (SelectNextFixedStructureObject())
-                        return true;
-
-                    FinishFixedStructureStage();
+                    // SelectNext advances only if the building is destroyed.
+                    if (!SelectNextFixedStructureObject())
+                        FinishFixedStructureStage();
                     return true;
                 }
-
-                ClearCurrentTarget();
                 ResumePath();
                 return false;
             }
 
             FaceObject(target);
-
             me->AttackStop();
             me->GetMotionMaster()->Clear();
             IsMovingPath = false;
 
-            if (RangedSpellTimer <= diff)
-            {
-                RangedSpellTimer = WG_ELITE_DEMOLISHER_RANGED_SPELL_TIMER;
-                CastRangedSpell(target);
-            }
-            else
+            if (RangedSpellTimer > diff)
             {
                 RangedSpellTimer -= diff;
+                return true;
             }
 
+            RangedSpellTimer = WG_ELITE_DEMOLISHER_RANGED_SPELL_TIMER;
+            uint32 health = target->GetGOValue()->Building.Health;
+            if (StructureAttackAttempted && health >= LastStructureHealth)
+                ++StructureNoDamageCount;
+            else
+                StructureNoDamageCount = 0;
+
+            if (StructureNoDamageCount >= 3)
+            {
+                RecoverStructureAttack(target);
+                return true;
+            }
+
+            LastStructureHealth = health;
+            StructureAttackAttempted = true;
+            CastRangedSpell(target);
             return true;
         }
 
@@ -5576,14 +5718,16 @@ public:
                 return false;
             }
 
-            FaceTarget(target);
-
+            // Do not launch a facing spline every tick during a chase.
             float distance = me->GetDistance(target);
 
             if (distance >= float(WG_ELITE_DEMOLISHER_RANGED_MIN_RANGE))
             {
+                ChaseTimeout = 0;
                 me->AttackStop();
                 me->GetMotionMaster()->Clear();
+                if (me->IsSplineEnabled())
+                    me->StopMoving();
                 IsMovingPath = false;
 
                 if (RangedSpellTimer <= diff)
@@ -5605,8 +5749,11 @@ public:
 
             if (distance <= float(WG_ELITE_DEMOLISHER_MELEE_RANGE))
             {
+                ChaseTimeout = 0;
                 me->AttackStop();
                 me->GetMotionMaster()->Clear();
+                if (me->IsSplineEnabled())
+                    me->StopMoving();
                 IsMovingPath = false;
 
                 if (MeleeSpellTimer <= diff)
@@ -5625,13 +5772,28 @@ public:
                 return true;
             }
 
-            me->AttackStop();
             IsMovingPath = false;
+            if (!ChaseTimeout)
+                ChaseTimeout = 10 * IN_MILLISECONDS;
+            if (ChaseTimeout <= diff)
+            {
+                IgnoreUnitTarget(target);
+                ClearCurrentTarget();
+                ResumePath();
+                return false;
+            }
+            ChaseTimeout -= diff;
 
-            if (me->GetMotionMaster()->GetCurrentMovementGeneratorType() != CHASE_MOTION_TYPE)
+            // The core chase generator requires GetVictim() == target.
+            // Keep scripted damage only (no ordinary melee swings).
+            if (me->GetVictim() != target)
+                me->Attack(target, false);
+
+            if (me->GetVictim() == target &&
+                me->GetMotionMaster()->GetCurrentMovementGeneratorType() != CHASE_MOTION_TYPE)
             {
                 me->GetMotionMaster()->Clear();
-                me->GetMotionMaster()->MoveChase(target);
+                me->GetMotionMaster()->MoveChase(target, 2.0f);
             }
 
             return true;
@@ -5664,8 +5826,25 @@ public:
                 return;
             }
 
-            if (!me->IsAlive())
+            if (!me->IsAlive() || !WorkshopAssigned)
                 return;
+
+            if (PathRetryTimer)
+                PathRetryTimer = PathRetryTimer > diff ? PathRetryTimer - diff : 0;
+
+            if (StructureRecoveryMoving)
+            {
+                if (StructureMoveTimeout <= diff || me->HasUnitState(UNIT_STATE_NOT_MOVE) || me->IsMovementPreventedByCasting())
+                {
+                    StructureRecoveryMoving = false;
+                    me->GetMotionMaster()->Clear();
+                    me->StopMoving();
+                    StructureRetryTimer = PathBackoffInterval;
+                }
+                else
+                    StructureMoveTimeout -= diff;
+                return;
+            }
 
             if (CurrentTargetType == WG_ELITE_TARGET_GAMEOBJECT)
             {
@@ -5699,6 +5878,12 @@ public:
 
             if (FixedStructureStageActive)
             {
+                if (StructureRetryTimer > diff)
+                {
+                    StructureRetryTimer -= diff;
+                    return;
+                }
+                StructureRetryTimer = 0;
                 if (SelectNextFixedStructureObject())
                     return;
 
@@ -5718,8 +5903,10 @@ public:
                 SearchTimer -= diff;
             }
 
-            ResumePath();
-            CheckPathProgress(diff);
+            if (IsMovingPath)
+                CheckPathProgress(diff);
+            else
+                ResumePath();
         }
     };
 
