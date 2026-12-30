@@ -31,6 +31,7 @@
 #include "GameTime.h"
 #include "Log.h"
 #include "MapManager.h"
+#include "MiscPackets.h"
 #include "ObjectAccessor.h"
 #include "ObjectMgr.h"
 #include "Opcodes.h"
@@ -113,6 +114,80 @@ static bool IsPlayerInWintergraspGraveyardArea(BattlefieldWG* wg, Player* player
     }
 
     return false;
+}
+
+
+// Use the safe-location coordinates used by Player::RepopAtGraveyard rather
+// than the spirit guide's spawn point. Keep the nearest actual graveyard,
+// regardless of faction, so a captured graveyard cannot be mistaken for a
+// nearby friendly one.
+static float constexpr WG_RESURRECT_GRAVEYARD_RADIUS = 70.0f;
+
+static BfGraveyard* FindWGGraveyardAtGhost(BattlefieldWG* wg, Player const* player)
+{
+    BfGraveyard* closest = nullptr;
+    float closestDistance = WG_RESURRECT_GRAVEYARD_RADIUS;
+    for (uint8 i = 0; i < BATTLEFIELD_WG_GRAVEYARD_MAX; ++i)
+    {
+        BfGraveyard* graveyard = wg->GetGraveyardById(i);
+        if (!graveyard)
+            continue;
+
+        WorldSafeLocsEntry const* loc = sWorldSafeLocsStore.LookupEntry(graveyard->GetGraveyardId());
+        if (!loc || loc->Continent != BATTLEFIELD_WG_MAPID)
+            continue;
+
+        float const distance = player->GetExactDist(loc->Loc.X, loc->Loc.Y, loc->Loc.Z);
+        if (distance <= WG_RESURRECT_GRAVEYARD_RADIUS && (!closest || distance < closestDistance))
+        {
+            closest = graveyard;
+            closestDistance = distance;
+        }
+    }
+
+    return closest;
+}
+
+static bool IsWGResurrectionGhost(Player const* player, TeamId teamId, uint32 zoneId)
+{
+    return player && player->IsInWorld() && !player->IsAlive() &&
+        player->HasFlag(PLAYER_FLAGS, PLAYER_FLAGS_GHOST) &&
+        player->GetTeamId() == teamId && player->GetMapId() == BATTLEFIELD_WG_MAPID &&
+        player->GetZoneId() == zoneId;
+}
+
+static void MoveWGGhostToFriendlyGraveyard(BattlefieldWG* wg, Player* player)
+{
+    // Match the normal release-spirit selection (nearest friendly graveyard
+    // by horizontal distance), ignoring missing or wrong-map safe locations.
+    WorldSafeLocsEntry const* closest = nullptr;
+    float closestDistance = 0.0f;
+    for (uint8 i = 0; i < BATTLEFIELD_WG_GRAVEYARD_MAX; ++i)
+    {
+        BfGraveyard* graveyard = wg->GetGraveyardById(i);
+        if (!graveyard || graveyard->GetControlTeamId() != player->GetTeamId())
+            continue;
+
+        WorldSafeLocsEntry const* loc = sWorldSafeLocsStore.LookupEntry(graveyard->GetGraveyardId());
+        if (!loc || loc->Continent != BATTLEFIELD_WG_MAPID)
+            continue;
+
+        float const distance = player->GetDistance2d(loc->Loc.X, loc->Loc.Y);
+        if (!closest || distance < closestDistance)
+        {
+            closest = loc;
+            closestDistance = distance;
+        }
+    }
+
+    if (!closest || !player->TeleportTo(closest->Continent, closest->Loc.X, closest->Loc.Y,
+            closest->Loc.Z, player->GetOrientation()))
+        return;
+
+    WorldPackets::Misc::DeathReleaseLoc packet;
+    packet.MapID = closest->Continent;
+    packet.Loc = Position(closest->Loc.X, closest->Loc.Y, closest->Loc.Z);
+    player->GetSession()->SendPacket(packet.Write());
 }
 
 static std::string const kWintergraspDiscordUrl = "https://stimpack.pe.kr/";
@@ -2112,6 +2187,12 @@ bool BattlefieldWG::SetupBattlefield()
 bool BattlefieldWG::Update(uint32 diff)
 {
     bool m_return = Battlefield::Update(diff);
+
+    // Workshop control is updated by the base update. Recheck waiting ghosts
+    // even between resurrection waves, including after a pending teleport.
+    ProcessWGResurrectQueue(TEAM_ALLIANCE, false);
+    ProcessWGResurrectQueue(TEAM_HORDE, false);
+
     if (m_saveTimer <= diff)
     {
         sWorld->setWorldState(WS_BATTLEFIELD_WG_ACTIVE, m_isActive);
@@ -3266,6 +3347,9 @@ void BattlefieldWG::AddPlayerToWGResurrectQueue(ObjectGuid playerGuid)
     if (teamId != TEAM_ALLIANCE && teamId != TEAM_HORDE)
         return;
 
+    if (!IsWGResurrectionGhost(player, teamId, GetZoneId()))
+        return;
+
     m_WGResurrectQueue[TEAM_ALLIANCE].erase(playerGuid);
     m_WGResurrectQueue[TEAM_HORDE].erase(playerGuid);
 
@@ -3280,27 +3364,50 @@ void BattlefieldWG::RemovePlayerFromWGResurrectQueue(ObjectGuid playerGuid)
 
 void BattlefieldWG::ResurrectWGTeamQueue(TeamId teamId)
 {
+    ProcessWGResurrectQueue(teamId, true);
+}
+
+void BattlefieldWG::ProcessWGResurrectQueue(TeamId teamId, bool resurrect)
+{
     if (teamId != TEAM_ALLIANCE && teamId != TEAM_HORDE)
         return;
 
-    if (m_WGResurrectQueue[teamId].empty())
-        return;
-
-    GuidUnorderedSet resurrectList = m_WGResurrectQueue[teamId];
-    m_WGResurrectQueue[teamId].clear();
-
-    for (ObjectGuid const& guid : resurrectList)
+    GuidUnorderedSet& queue = m_WGResurrectQueue[teamId];
+    // Teleports and resurrection can trigger player callbacks which remove
+    // queue entries. Iterate a snapshot and keep pending relocations queued.
+    GuidUnorderedSet const waiting = queue;
+    for (ObjectGuid const& guid : waiting)
     {
+        if (!queue.count(guid))
+            continue;
+
         Player* player = ObjectAccessor::FindPlayer(guid);
-        if (!player)
+        if (!IsWGResurrectionGhost(player, teamId, GetZoneId()))
+        {
+            queue.erase(guid);
+            continue;
+        }
+
+        if (player->IsBeingTeleported())
             continue;
 
-        if (player->IsAlive())
+        BfGraveyard* graveyard = FindWGGraveyardAtGhost(this, player);
+        if (!graveyard || graveyard->GetControlTeamId() != teamId)
+        {
+            // Between waves only relocate ghosts at a lost graveyard. At the
+            // wave, also prevent remote resurrection outside a graveyard.
+            if (graveyard || resurrect)
+                MoveWGGhostToFriendlyGraveyard(this, player);
+
+            // Wait for teleport acknowledgement, then re-check ownership at
+            // the next regular wave. Never resurrect at the old position.
+            continue;
+        }
+
+        if (!resurrect)
             continue;
 
-        if (player->GetTeamId() != teamId)
-            continue;
-
+        queue.erase(guid);
         player->ResurrectPlayer(1.0f);
         player->CastSpell(player, SPELL_SPIRITUAL_IMMUNITY, true);
         player->SpawnCorpseBones();
