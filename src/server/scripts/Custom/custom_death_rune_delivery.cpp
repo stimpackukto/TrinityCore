@@ -442,7 +442,7 @@ namespace
             "죽음의 룬 공물 납품 보상",
             Trinity::StringFormat(
                 "죽음의 룬 공물 주기 {}에서 계정 기준 총 {}개를 납품하여 추첨 대상이 되었으며, "
-                "저형의 파편 1개를 받았습니다. 죽음의 룬 공물 파편 보상은 계정당 하루 1회만 받을 수 있습니다.",
+                "처형의 파편 1개를 받았습니다. 죽음의 룬 공물 파편 보상은 계정당 하루 1회만 받을 수 있습니다.",
                 cycleId,
                 candidate.DeliveredRuneCount));
 
@@ -972,7 +972,7 @@ private:
             "|cffC41F3B[죽음의 룬 공물]|r 달라란 제단의 공물 100개가 완성되었습니다. "
             "5분 뒤 제단 30야드 안의 살아있는 용사들에게 2시간 동안 죽음의 룬 축복이 적용됩니다. "
             "계정 기준 20개 이상 납품했으며 오늘 공물 파편 보상을 받지 않은 계정 중 1명을 추첨하여 "
-            "저형의 파편 1개를 우편으로 지급합니다.");
+            "처형의 파편 1개를 우편으로 지급합니다.");
 
         BroadcastDeathRuneAddonMessage(
             "DEATHRUNE:TIMER:START:" + std::to_string(DALARAN_RITUAL_DELAY_SEC));
@@ -1062,7 +1062,7 @@ private:
 
                 SendServerAnnouncement(
                     "|cffC41F3B[죽음의 룬 공물]|r 계정 기준 20개 이상 납품했으며 "
-                    "오늘 공물 파편 보상을 받지 않은 대상이 없어 저형의 파편 추첨이 진행되지 않았습니다.");
+                    "오늘 공물 파편 보상을 받지 않은 대상이 없어 처형의 파편 추첨이 진행되지 않았습니다.");
             }
             else
             {
@@ -1086,7 +1086,7 @@ private:
 
                     SendServerAnnouncement(Trinity::StringFormat(
                         "|cffC41F3B[죽음의 룬 공물]|r 계정 기준 {}개를 납품한 {}님이 공물 추첨에 선정되어 "
-                        "저형의 파편 1개를 우편으로 받았습니다.",
+                        "처형의 파편 1개를 우편으로 받았습니다.",
                         rewardCandidate.DeliveredRuneCount,
                         rewardCandidate.CharacterName));
                 }
@@ -1099,7 +1099,7 @@ private:
                         DEATH_RUNE_REWARD_FAILED);
 
                     SendServerAnnouncement(
-                        "|cffC41F3B[죽음의 룬 공물]|r 저형의 파편 우편 발송에 실패했습니다. "
+                        "|cffC41F3B[죽음의 룬 공물]|r 처형의 파편 우편 발송에 실패했습니다. "
                         "관리자 확인이 필요합니다.");
                 }
             }
