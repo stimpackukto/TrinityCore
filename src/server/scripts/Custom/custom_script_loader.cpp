@@ -56,6 +56,7 @@ void AddSC_custom_friend_login_fcm();
 void AddSC_custom_wsg_hide_and_seek();
 void AddSC_custom_wsg_supply_wagon();
 void AddSC_custom_scourge_invasion();
+void AddSC_custom_hillsbrad_field_war();
 void AddSC_custom_death_rune_delivery();
 void AddSC_custom_scourge_dungeon_mode();
 void AddSC_custom_treasure_hunt();
@@ -100,6 +101,7 @@ void AddCustomScripts()
 	AddSC_custom_wsg_hide_and_seek();
 	AddSC_custom_wsg_supply_wagon();
 	AddSC_custom_scourge_invasion();
+	AddSC_custom_hillsbrad_field_war();
 	AddSC_custom_death_rune_delivery();
 	AddSC_custom_scourge_dungeon_mode();
 	AddSC_custom_treasure_hunt();
