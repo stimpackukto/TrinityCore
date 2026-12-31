@@ -283,50 +283,64 @@ namespace
         out += "'";
         return out;
     }
+
+    // A fixed shell program keeps the header out of argv. Only private
+    // notification workers wait for the receipt. Map updates never wait on HTTP.
+    bool DispatchFcm(uint32 category, std::string const& title, std::string const& body, uint32 account, bool background)
+    {
+        std::string command = "( trap '' HUP; category=" + std::to_string(category) + R"FCM(
+report() { logger -t worldserver-fcm -- "category=$category $1"; }
+key=$STIMPACK_FCM_SECRET
+if [ -z "$key" ]; then
+    key=$(sed -n 's/^STIMPACK_FCM_SECRET=\([a-f0-9]\{64\}\)$/\1/p' /etc/trinity-fcm.env 2>/dev/null)
+    if [ -z "$key" ]; then report 'missing or invalid /etc/trinity-fcm.env'; exit 1; fi
+fi
+if printf '%s' "$key" | LC_ALL=C grep -q '[[:cntrl:]]' || [ "$(printf '%s' "$key" | wc -l)" -ne 0 ]; then
+    report 'invalid FCM header'; exit 1
+fi
+response=$(printf 'X-FCM-Secret: %s\n' "$key" |
+    curl -q -sS --connect-timeout 3 --max-time 60 --header @- --header 'X-FCM-Receipt: 1' \
+    --write-out ' http=%{http_code}' https://stimpack.pe.kr/api/community/fcm/send_category.php \
+    --data-urlencode type=category_notice )FCM"
+            + "--data-urlencode " + ShellEscape("account_id=" + std::to_string(account))
+            + " --data-urlencode " + ShellEscape("category=" + std::to_string(category))
+            + " --data-urlencode " + ShellEscape("title=" + title)
+            + " --data-urlencode " + ShellEscape("body=" + body) + R"FCM( 2>/dev/null)
+status=$?
+if [ "$status" -ne 0 ]; then report "curl_exit=$status"; exit 1; fi
+http=${response##* http=}
+case "$http" in
+    200) ;;
+    [0-9][0-9][0-9]) report "http=$http"; exit 1 ;;
+    *) report 'invalid HTTP response'; exit 1 ;;
+esac
+case "$response" in
+    *[!a-z0-9_=" "]*) report 'invalid receipt'; exit 1 ;;
+esac
+if ! printf '%s\n' "$response" | grep -Eq '^(sent|partial|quiet|no_targets|failed) sent=[0-9]+ failed=[0-9]+ http=200$'; then
+    report 'unexpected response, check GameLab version'; exit 1
+fi
+report "$response"
+case "$response" in
+    sent\ sent=[1-9]*|partial\ sent=[1-9]*) exit 0 ;;
+    *) exit 1 ;;
+esac
+) </dev/null)FCM";
+
+        if (background)
+            command += " &";
+
+        return std::system(command.c_str()) == 0;
+    }
 }
 
 void SendFcmCategory(uint32 categoryId, std::string const& /*categoryCode*/, std::string const& title, std::string const& body, uint32 targetAccountId)
 {
-    char const* secret = std::getenv("STIMPACK_FCM_SECRET");
-    if (!secret || !*secret)
-    {
-        TC_LOG_ERROR("custom", "FCM disabled: STIMPACK_FCM_SECRET is missing");
-        return;
-    }
-
-    // Reject header injection before passing the secret through stdin.
-    if (std::string(secret).find_first_of("\r\n") != std::string::npos)
-    {
-        TC_LOG_ERROR("custom", "FCM disabled: STIMPACK_FCM_SECRET contains a line break");
-        return;
-    }
-
-    // curl 7.55+ reads headers from stdin; the secret stays outside argv and the URL.
-    std::string command = Trinity::StringFormat(
-        "( trap '' HUP; response=$(printf 'X-FCM-Secret: %s\\n' \"$STIMPACK_FCM_SECRET\" | "
-        "curl -q -fsS --connect-timeout 2 --max-time 8 --header @- "
-        "-G https://stimpack.pe.kr/api/community/fcm/send_category.php "
-        "--data-urlencode {} --data-urlencode {} --data-urlencode {} --data-urlencode {} "
-        "--data-urlencode type=category_notice 2>/dev/null); status=$?; "
-        "if [ $status -ne 0 ]; then logger -t worldserver-fcm -- \"category={} curl_exit=$status\"; "
-        "elif ! printf '%s' \"$response\" | grep -Eq '\\\"success\\\"[[:space:]]*:[[:space:]]*true'; "
-        "then logger -t worldserver-fcm -- 'category={} unexpected or failed response'; fi ) </dev/null &",
-        ShellEscape("account_id=" + std::to_string(targetAccountId)),
-        ShellEscape("category=" + std::to_string(categoryId)),
-        ShellEscape("title=" + title),
-        ShellEscape("body=" + body), categoryId, categoryId
-    );
-
-    if (std::system(command.c_str()) != 0)
-    {
+    if (!DispatchFcm(categoryId, title, body, targetAccountId, true))
         TC_LOG_ERROR("custom", "[CustomRP] FCM launch failed, category={}", categoryId);
-        return;
-    }
+}
 
-    TC_LOG_INFO(
-        "custom",
-        "[CustomRP] FCM 백그라운드 요청: category={}, account_id={}",
-        categoryId,
-        targetAccountId
-    );
+bool SendAccountFcmAndWait(uint32 categoryId, std::string const& title, std::string const& body, uint32 accountId)
+{
+    return accountId != 0 && DispatchFcm(categoryId, title, body, accountId, false);
 }

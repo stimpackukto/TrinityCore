@@ -25,3 +25,6 @@ void UpdateAuctionHistory(uint32 accountId, uint32 auctionId, std::string type, 
 
 // FCM 카테고리 알림 발송
 void SendFcmCategory(uint32 categoryId, std::string const& categoryCode, std::string const& title, std::string const& body, uint32 targetAccountId = 0);
+
+// Background workers only. True if Firebase accepted at least one device.
+bool SendAccountFcmAndWait(uint32 categoryId, std::string const& title, std::string const& body, uint32 accountId);

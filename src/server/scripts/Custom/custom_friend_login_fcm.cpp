@@ -10,19 +10,24 @@
 #include <exception>
 #include <string>
 #include <thread>
+#include <mutex>
+#include <unordered_set>
 
 namespace
 {
     static constexpr uint32 FRIEND_FCM_CATEGORY_ID = 7;
-    static constexpr char const* FRIEND_FCM_CATEGORY_CODE = "7";
     static constexpr uint32 FRIEND_LOGIN_FCM_COOLDOWN_MINUTES = 30;
 
     static constexpr uint32 MAIL_FCM_CATEGORY_ID = 6;
-    static constexpr char const* MAIL_FCM_CATEGORY_CODE = "6";
     static constexpr uint32 MAIL_FCM_INTERVAL_MS = 60 * 1000;
     static constexpr uint32 MAIL_FCM_LIMIT = 50;
     static constexpr uint8 MAIL_CHECK_MASK_READ_SQL = 1;
 
+    std::mutex g_LoginLock;
+    std::unordered_set<uint32> g_PendingLogins;
+    // Only the single mail worker accesses the cursor. Failed rows are
+    // revisited on the next pass without starving newer messages.
+    uint32 g_MailCursor = 0;
     std::atomic_bool g_MailArrivalFcmRunning{ false };
 
     std::string SqlEscape(std::string const& value)
@@ -78,6 +83,10 @@ namespace
         {
             uint32 targetAccountId = result->Fetch()[0].GetUInt32();
 
+            if (!SendAccountFcmAndWait(FRIEND_FCM_CATEGORY_ID, "친구 접속 알림",
+                    Trinity::StringFormat("{} 님이 접속했습니다.", characterName), targetAccountId))
+                continue;
+
             LoginDatabase.PExecute(
                 "INSERT INTO lightguardian_community.fcm_friend_login_cooldown "
                 "(target_account_id, login_character_guid, login_account_id, login_character_name, last_sent_at) "
@@ -88,14 +97,6 @@ namespace
                 loginCharacterGuid,
                 loginAccountId,
                 SqlEscape(characterName)
-            );
-
-            SendFcmCategory(
-                FRIEND_FCM_CATEGORY_ID,
-                FRIEND_FCM_CATEGORY_CODE,
-                "친구 접속 알림",
-                Trinity::StringFormat("{} 님이 접속했습니다.", characterName),
-                targetAccountId
             );
         } while (result->NextRow());
     }
@@ -109,9 +110,17 @@ namespace
         uint32 loginCharacterGuid = uint32(player->GetGUID().GetCounter());
         std::string characterName = player->GetName();
 
+        {
+            std::lock_guard<std::mutex> guard(g_LoginLock);
+            if (!g_PendingLogins.insert(loginCharacterGuid).second)
+                return;
+        }
+
         std::thread([loginAccountId, loginCharacterGuid, characterName]()
         {
             NotifyFriendAccountsBackground(loginAccountId, loginCharacterGuid, characterName);
+            std::lock_guard<std::mutex> guard(g_LoginLock);
+            g_PendingLogins.erase(loginCharacterGuid);
         }).detach();
     }
 
@@ -128,14 +137,23 @@ namespace
             "  AND m.expire_time > {} "
             "  AND (m.checked & {}) = 0 "
             "  AND l.mail_id IS NULL "
-            "ORDER BY m.deliver_time ASC, m.id ASC "
+            "  AND m.id > {} "
+            "  AND EXISTS (SELECT 1 FROM lightguardian_community.fcm_device_token d "
+            "    INNER JOIN lightguardian_community.fcm_notification_category cat ON cat.id = 6 AND cat.is_active = 1 "
+            "    LEFT JOIN lightguardian_community.fcm_user_preference pref "
+            "      ON pref.account_id = d.account_id AND pref.category_code = cat.code "
+            "    WHERE d.account_id = c.account AND d.is_active = 1 AND d.fcm_token <> '' "
+            "      AND COALESCE(pref.is_enabled, 1) = 1) "
+            "ORDER BY m.id ASC "
             "LIMIT {}",
             now,
             now,
             uint32(MAIL_CHECK_MASK_READ_SQL),
+            g_MailCursor,
             MAIL_FCM_LIMIT
         );
 
+        uint32 processed = 0;
         if (result)
         {
             do
@@ -147,6 +165,14 @@ namespace
                 uint32 receiverAccountId = fields[2].GetUInt32();
                 std::string subject = fields[4].GetString();
 
+                ++processed;
+                g_MailCursor = mailId;
+                if (!SendAccountFcmAndWait(MAIL_FCM_CATEGORY_ID, "[우편] 새 우편 도착",
+                        subject.empty() ? "새 우편이 도착했습니다."
+                            : Trinity::StringFormat("새 우편이 도착했습니다. 제목: {}", subject),
+                        receiverAccountId))
+                    continue;
+
                 CharacterDatabase.PExecute(
                     "INSERT IGNORE INTO lightguardian_community.fcm_mail_notify_log "
                     "(mail_id, receiver_guid, receiver_account_id, sent_at) "
@@ -155,19 +181,11 @@ namespace
                     receiverGuid,
                     receiverAccountId
                 );
-
-                SendFcmCategory(
-                    MAIL_FCM_CATEGORY_ID,
-                    MAIL_FCM_CATEGORY_CODE,
-                    "[우편] 새 우편 도착",
-                    subject.empty()
-                        ? "새 우편이 도착했습니다."
-                        : Trinity::StringFormat("새 우편이 도착했습니다. 제목: {}", subject),
-                    receiverAccountId
-                );
             } while (result->NextRow());
         }
 
+        if (processed < MAIL_FCM_LIMIT)
+            g_MailCursor = 0;
         g_MailArrivalFcmRunning.store(false);
     }
 
