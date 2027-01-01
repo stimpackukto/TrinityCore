@@ -1,4 +1,7 @@
 // Hillsbrad field war. All encounter state and world objects belong to map 0.
+#include "DatabaseEnv.h"
+#include "WorldSession.h"
+#include <chrono>
 #include "ScriptMgr.h"
 #include "Spell.h"
 #include "SpellMgr.h"
@@ -218,11 +221,30 @@ struct Army
 constexpr uint32 RogueStunCooldown = 12000, StunSpacing = 6000, HealerWindow = 8000;
 using BattleTimes = std::unordered_map<ObjectGuid, uint32>;
 
+struct Contribution
+{
+    uint32 points = 0, activeMs = 0, lastAction = 0;
+    uint32 healing = 0, siege = 0;
+    BattleTimes pvpCredit;
+
+    void Touch(uint32 now)
+    {
+        // Count intervals between actions only. No credit for standing in range.
+        if (lastAction && lastAction - now <= 10000)
+            activeMs += lastAction - now;
+        lastAction = now;
+    }
+};
+
 struct Encounter
 {
     bool running = false;
     uint32 remaining = Duration, wave = Wave, check = 0;
     Army armies[2];
+    uint64 id = 0;
+    BattleTimes wounded;
+    std::unordered_map<ObjectGuid, Contribution> scores;
+    std::unordered_map<ObjectGuid, BattleTimes> hits;
     // Record the remaining battle time at impact. Spell damage does not
     // always establish a persistent attacker link.
     BattleTimes lastHit, lastHeal, lastStun;
@@ -259,6 +281,115 @@ bool InArmy(Army const& army, ObjectGuid guid)
 {
     return guid == army.leader || std::find(army.troops.begin(), army.troops.end(), guid) != army.troops.end();
 }
+
+bool Participant(Player* p)
+{
+    return p && p->IsInWorld() && p->GetMapId() == 0 && !p->IsGameMaster() && Inside(p);
+}
+
+void CreditDeath(Unit* killer, Unit* victim)
+{
+    if (!victim || !victim->IsInWorld() || victim->GetMapId() != 0 || !War.running)
+        return;
+    auto hits = War.hits.find(victim->GetGUID());
+    if (hits == War.hits.end())
+        return;
+    Player* owner = killer ? killer->GetCharmerOrOwnerPlayerOrPlayerItself() : nullptr;
+    bool pvp = victim->IsPlayer();
+    if (Inside(victim))
+        for (auto const& hit : hits->second)
+        {
+            Player* p = victim->GetMap()->GetPlayer(hit.first);
+            if (!Participant(p) || hit.second - War.remaining > 15000)
+                continue;
+            Contribution& c = War.scores[p->GetGUID()];
+            if (pvp)
+            {
+                uint32& last = c.pvpCredit[victim->GetGUID()];
+                if (last && last - War.remaining < 120000)
+                    continue;
+                last = War.remaining;
+            }
+            if (p == owner)
+            {
+                c.points += pvp ? 30 : 10;
+                if (victim->GetExactDist2d(War.armies[p->GetTeamId()].base) <= CommanderRadius)
+                    c.points += 15;
+            }
+            else
+                c.points += pvp ? 15 : 5;
+        }
+    War.hits.erase(hits);
+}
+
+class hillsbrad_combat final : public UnitScript
+{
+public:
+    hillsbrad_combat() : UnitScript("hillsbrad_combat") { }
+
+    void OnDamage(Unit* attacker, Unit* victim, uint32& damage) override
+    {
+        if (!damage || !attacker || !victim || !victim->IsInWorld() || victim->GetMapId() != 0 || !War.running ||
+            !Inside(victim) || !Inside(attacker))
+            return;
+        Player* p = attacker->GetCharmerOrOwnerPlayerOrPlayerItself();
+        if (!Participant(p))
+            return;
+        Army const& enemy = War.armies[1 - p->GetTeamId()];
+        if (Player* other = victim->ToPlayer())
+        {
+            if (!Participant(other) || other->GetTeamId() == p->GetTeamId() ||
+                p->GetSession()->GetAccountId() == other->GetSession()->GetAccountId())
+                return;
+        }
+        else if (!InArmy(enemy, victim->GetGUID()))
+            return;
+
+        Contribution& c = War.scores[p->GetGUID()];
+        c.Touch(War.remaining);
+        War.hits[victim->GetGUID()][p->GetGUID()] = War.remaining;
+        War.wounded[victim->GetGUID()] = War.remaining;
+        if (victim->GetGUID() == enemy.leader)
+        {
+            c.siege += std::min<uint32>(damage, victim->GetHealth());
+            c.points += c.siege / 10000 * 10;
+            c.siege %= 10000;
+        }
+    }
+
+    void OnHeal(Unit* healer, Unit* target, uint32& gain) override
+    {
+        if (!gain || !healer || !target || !target->IsInWorld() || target->GetMapId() != 0 || !War.running ||
+            !Inside(healer) || !Inside(target))
+            return;
+        Player* p = healer->GetCharmerOrOwnerPlayerOrPlayerItself();
+        if (!Participant(p) || p == target)
+            return;
+        if (Player* ally = target->ToPlayer())
+        {
+            if (!Participant(ally) || ally->GetTeamId() != p->GetTeamId())
+                return;
+        }
+        else if (!InArmy(War.armies[p->GetTeamId()], target->GetGUID()))
+            return;
+        auto hit = War.wounded.find(target->GetGUID());
+        if (hit == War.wounded.end() || hit->second - War.remaining > 15000)
+            return;
+        Contribution& c = War.scores[p->GetGUID()];
+        c.Touch(War.remaining);
+        c.healing += gain;
+        c.points += c.healing / 10000 * 5;
+        c.healing %= 10000;
+    }
+};
+
+class hillsbrad_kills final : public PlayerScript
+{
+public:
+    hillsbrad_kills() : PlayerScript("hillsbrad_kills") { }
+    void OnPVPKill(Player* killer, Player* victim) override { CreditDeath(killer, victim); }
+    void OnPlayerKilledByCreature(Creature* killer, Player* victim) override { CreditDeath(killer, victim); }
+};
 
 // Only use native area/chain spells with an enabled targeting hook.
 bool AreaReady(uint32 id)
@@ -438,6 +569,8 @@ struct npc_hillsbrad_field_war : CreatureAI
         return false;
     }
 
+    void JustDied(Unit* killer) override { CreditDeath(killer, me); }
+
     void DamageTaken(Unit* attacker, uint32& damage, DamageEffectType, SpellInfo const*) override
     {
         // Recheck at impact for projectiles and periodic damage between AI ticks.
@@ -448,7 +581,7 @@ struct npc_hillsbrad_field_war : CreatureAI
             return;
         }
         if (damage)
-            War.lastHit[me->GetGUID()] = War.remaining;
+            War.wounded[me->GetGUID()] = War.lastHit[me->GetGUID()] = War.remaining;
         if (attacker->GetCharmerOrOwnerPlayerOrPlayerItself())
             aggressor = attacker->GetGUID();
     }
@@ -457,7 +590,7 @@ struct npc_hillsbrad_field_war : CreatureAI
     {
         if (damage && victim && victim->IsPlayer() && me->GetMapId() == 0 &&
             War.running && Inside(me) && Enemy(victim))
-            War.lastHit[victim->GetGUID()] = War.remaining;
+            War.wounded[victim->GetGUID()] = War.lastHit[victim->GetGUID()] = War.remaining;
     }
 
     void HealReceived(Unit* healer, uint32& amount) override
@@ -1168,8 +1301,121 @@ bool Reinforce(Map* map, unsigned side, unsigned count)
     return true;
 }
 
-void Finish(Map* map, std::string const& result)
+enum class Outcome { Cancel, Alliance, Horde, Draw };
+
+struct Rank
 {
+    uint32 minimum;
+    char const* name;
+    uint32 honor, fragments, rp;
+};
+
+constexpr Rank Ranks[] = {
+    { 350, "전쟁영웅", 1000, 5, 4500 },
+    { 200, "백인대장", 500, 3, 2000 },
+    { 100, "정예병", 300, 2, 1000 },
+    { 30, "일반병", 100, 1, 500 }
+};
+
+void GrantItem(Player* p, uint32 entry, uint32 count)
+{
+    if (!count)
+        return;
+    ItemPosCountVec dest;
+    // AddItem alone can report success after storing only a partial stack.
+    if (p->CanStoreNewItem(NULL_BAG, NULL_SLOT, dest, entry, count) != EQUIP_ERR_OK ||
+        !p->AddItem(entry, count))
+        p->SendItemRetrievalMail(entry, count);
+}
+
+void Reward(Player* p, Contribution const& c, Rank const& rank, Outcome outcome)
+{
+    bool win = outcome == (p->GetTeamId() == 0 ? Outcome::Alliance : Outcome::Horde);
+    bool draw = outcome == Outcome::Draw;
+    uint32 account = p->GetSession()->GetAccountId();
+    uint32 rp = std::min(5000u, rank.rp + (win ? 500u : draw ? 200u : 100u));
+    uint32 runes = win ? 3 : draw ? 2 : 1;
+    uint32 fragments = rank.fragments + (win ? 5 : draw ? 3 : 2);
+    uint32 gem = win ? urand(56919, 56923) : 0;
+    uint32 shards[5] = {};
+    if (win)
+        for (unsigned i = 0; i < 5; ++i)
+            ++shards[urand(0, 4)];
+    bool bag = win && urand(1, 1000) == 1;
+
+    uint32 honor = p->GetHonorPoints(), arena = p->GetArenaPoints();
+    uint32 honorCap = sWorld->getIntConfig(CONFIG_MAX_HONOR_POINTS);
+    uint32 arenaCap = sWorld->getIntConfig(CONFIG_MAX_ARENA_POINTS);
+    uint32 target = std::min(honorCap, win ? 75000u : honor + rank.honor + (draw ? 500u : 300u));
+    auto trans = CharacterDatabase.BeginTransaction();
+    if (target > honor)
+        p->ModifyHonorPoints(target - honor, trans);
+    if (win && arena < arenaCap)
+        p->ModifyArenaPoints(std::min(100u, arenaCap - arena), trans);
+    honor = p->GetHonorPoints() - honor;
+    arena = p->GetArenaPoints() - arena;
+
+    // Keep the account credit and its unique per-battle receipt together.
+    trans->PAppend("INSERT INTO hillsbrad_war_rewards "
+        "(battle_id,account_id,character_guid,result,score,active_ms,honor_gain,arena_gain,rp,runes,fragments,"
+        "gem,shard_56924,shard_56925,shard_56926,shard_56927,shard_56928,bag) "
+        "VALUES ({},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{})",
+        War.id, account, p->GetGUID().GetCounter(), win ? 1 : draw ? 2 : 0, c.points, c.activeMs,
+        honor, arena, rp, runes, fragments, gem, shards[0], shards[1], shards[2], shards[3], shards[4], int(bag));
+    trans->PAppend("UPDATE appdata.account_data SET reg_point = reg_point + {} WHERE id = {}", rp, account);
+    CharacterDatabase.CommitTransaction(trans);
+
+    GrantItem(p, 22484, runes);
+    GrantItem(p, 56940, fragments);
+    if (win)
+    {
+        GrantItem(p, gem, 1);
+        for (unsigned i = 0; i < 5; ++i)
+            GrantItem(p, 56924 + i, shards[i]);
+        if (bag)
+        {
+            GrantItem(p, 23162, 1);
+            std::string message = "[힐스브래드] " + std::string(p->GetName()) + "님이 광활한 여행자의 가방을 획득했습니다!";
+            sWorld->SendGlobalText(message.c_str(), nullptr);
+        }
+    }
+    ChatHandler(p->GetSession()).SendSysMessage(std::string("[힐스브래드] ") + rank.name +
+        " | 기여도 " + std::to_string(c.points) + " | 명예 +" + std::to_string(honor) +
+        " | 투기장 +" + std::to_string(arena) + " | RP +" + std::to_string(rp));
+}
+
+void Settle(Map* map, Outcome outcome)
+{
+    std::unordered_map<uint32, Player*> best;
+    for (auto const& ref : map->GetPlayers())
+    {
+        Player* p = ref.GetSource();
+        if (!Participant(p))
+            continue;
+        auto it = War.scores.find(p->GetGUID());
+        if (it == War.scores.end() || it->second.activeMs < 60000 || it->second.points < 30)
+            continue;
+        Player*& selected = best[p->GetSession()->GetAccountId()];
+        if (!selected || it->second.points > War.scores.at(selected->GetGUID()).points)
+            selected = p;
+    }
+    for (auto const& pair : best)
+    {
+        Player* p = pair.second;
+        Contribution const& c = War.scores.at(p->GetGUID());
+        for (Rank const& rank : Ranks)
+            if (c.points >= rank.minimum)
+            {
+                Reward(p, c, rank, outcome);
+                break;
+            }
+    }
+}
+
+void Finish(Map* map, std::string const& result, Outcome outcome = Outcome::Cancel)
+{
+    if (War.running && outcome != Outcome::Cancel)
+        Settle(map, outcome);
     War.running = false;
     for (Army& army : War.armies)
     {
@@ -1189,6 +1435,15 @@ void Finish(Map* map, std::string const& result)
 
 void Start(Map* map)
 {
+    if (!CharacterDatabase.Query("SELECT EXISTS(SELECT 1 FROM hillsbrad_war_rewards LIMIT 1), "
+        "EXISTS(SELECT id, reg_point FROM appdata.account_data LIMIT 1)"))
+        return Announce(map, "진영전 시작 실패 - 보상 기록 및 RP 테이블을 확인하세요.");
+    for (uint32 entry : { 22484u, 56940u, 23162u, 56919u, 56920u, 56921u, 56922u, 56923u,
+                          56924u, 56925u, 56926u, 56927u, 56928u })
+        if (!sObjectMgr->GetItemTemplate(entry))
+            return Announce(map, "진영전 시작 실패 - 보상 아이템 누락 " + std::to_string(entry));
+    War.id = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
     for (auto const& pair : Entries)
     {
         for (uint32 entry : pair)
@@ -1286,6 +1541,7 @@ public:
                     ++it;
             }
         };
+        prune(War.wounded, 15000);
         prune(War.lastHit, 3000);
         prune(War.lastHeal, HealerWindow);
         prune(War.lastStun, StunSpacing);
@@ -1295,9 +1551,10 @@ public:
             return Finish(map, "진영전 중단 - 사령관 개체 유실");
         if (!a->IsAlive() || !h->IsAlive())
             return Finish(map, !a->IsAlive() && !h->IsAlive() ? "진영전 무승부 - 양측 사령관 전사" :
-                a->IsAlive() ? "힐스브래드 진영전 얼라이언스 승리!" : "힐스브래드 진영전 호드 승리!");
+                a->IsAlive() ? "힐스브래드 진영전 얼라이언스 승리!" : "힐스브래드 진영전 호드 승리!",
+                a->IsAlive() ? Outcome::Alliance : h->IsAlive() ? Outcome::Horde : Outcome::Draw);
         if (!War.remaining)
-            return Finish(map, "힐스브래드 진영전 시간 종료 - 무승부");
+            return Finish(map, "힐스브래드 진영전 시간 종료 - 무승부", Outcome::Draw);
 
         for (unsigned side : { 0u, 1u })
         {
@@ -1377,6 +1634,8 @@ void AddSC_custom_hillsbrad_field_war()
     using namespace HillsbradWar;
     RegisterCreatureAI(npc_hillsbrad_field_war);
     RegisterSpellScript(spell_hillsbrad_field_area);
+    new hillsbrad_combat();
+    new hillsbrad_kills();
     new hillsbrad_war_world();
     new hillsbrad_war_commands();
 }
