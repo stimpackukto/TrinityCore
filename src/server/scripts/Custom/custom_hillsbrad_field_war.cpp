@@ -31,6 +31,7 @@ using namespace Trinity::ChatCommands;
 
 constexpr float X = -335.073120f, Y = -697.704712f, Z = 57.168789f;
 constexpr float Radius = 100.0f, BaseOffset = 80.0f, TowerBypass = 22.0f;
+constexpr float CommanderRadius = 15.0f;
 constexpr uint32 Duration = 1200000, Wave = 30000;
 enum Role : unsigned { Warrior, Rogue, Hunter, Mage, Priest, Commander, RoleCount };
 constexpr uint32 Entries[RoleCount][2] = {
@@ -277,9 +278,55 @@ struct npc_hillsbrad_field_war : CreatureAI
         return player && player->GetTeamId() != side && !player->IsGameMaster() && Inside(player);
     }
 
+    bool Besieged() const
+    {
+        // Only living members of the opposing formation can open this HQ.
+        // Use center distance so different model sizes do not change the radius.
+        for (ObjectGuid guid : War.armies[1 - side].troops)
+            if (Creature* troop = me->GetMap()->GetCreature(guid))
+                if (troop->IsInWorld() && troop->IsAlive() && Inside(troop) &&
+                    !troop->GetCharmerOrOwnerPlayerOrPlayerItself() &&
+                    me->GetExactDist(*troop) <= CommanderRadius)
+                    return true;
+        return false;
+    }
+
+    void HoldHQ()
+    {
+        Position const& base = War.armies[side].base;
+        if (me->GetExactDist2d(base) > 2.0f && !retry)
+        {
+            me->GetMotionMaster()->MovePoint(3, base);
+            retry = 5000;
+        }
+    }
+
+    bool UpdateCommander()
+    {
+        if (Besieged())
+        {
+            me->RemoveUnitFlag(UNIT_FLAG_NON_ATTACKABLE);
+            return true;
+        }
+
+        if (!me->HasUnitFlag(UNIT_FLAG_NON_ATTACKABLE) || me->IsInCombat() || me->GetVictim())
+        {
+            me->SetUnitFlag(UNIT_FLAG_NON_ATTACKABLE);
+            // Break combat without an evade/reset or any health adjustment.
+            me->CombatStop(true);
+            aggressor.Clear();
+            War.lastHit.erase(me->GetGUID());
+            retry = 0;
+        }
+        HoldHQ();
+        return false;
+    }
+
     void DamageTaken(Unit* attacker, uint32& damage, DamageEffectType, SpellInfo const*) override
     {
-        if (me->GetMapId() != 0 || !War.running || !Inside(me) || !Enemy(attacker))
+        // Recheck at impact for projectiles and periodic damage between AI ticks.
+        if (me->GetMapId() != 0 || !War.running || !Inside(me) || !Enemy(attacker) ||
+            (leader && (me->HasUnitFlag(UNIT_FLAG_NON_ATTACKABLE) || !Besieged())))
         {
             damage = 0;
             return;
@@ -408,7 +455,9 @@ struct npc_hillsbrad_field_war : CreatureAI
         Army const& army = War.armies[side];
         for (ObjectGuid guid : army.troops)
             consider(me->GetMap()->GetCreature(guid), true);
-        consider(me->GetMap()->GetCreature(army.leader), false);
+        if (Creature* commander = me->GetMap()->GetCreature(army.leader))
+            if (!commander->HasUnitFlag(UNIT_FLAG_NON_ATTACKABLE))
+                consider(commander, false);
         std::vector<Player*> players;
         me->GetPlayerListInGrid(players, AggroRange());
         for (Player* player : players)
@@ -520,6 +569,8 @@ struct npc_hillsbrad_field_war : CreatureAI
             return;
         }
         think = 500;
+        if (leader && !UpdateCommander())
+            return;
         if (me->HasUnitState(UNIT_STATE_STUNNED | UNIT_STATE_CONFUSED | UNIT_STATE_FLEEING | UNIT_STATE_CASTING))
             return;
         Unit* victim = me->GetVictim();
@@ -579,11 +630,7 @@ struct npc_hillsbrad_field_war : CreatureAI
             EnterEvadeMode(EVADE_REASON_NO_HOSTILES);
         if (leader)
         {
-            if (me->GetExactDist2d(War.armies[side].base) > 2.0f && !retry)
-            {
-                me->GetMotionMaster()->MovePoint(3, War.armies[side].base);
-                retry = 5000;
-            }
+            HoldHQ();
             return;
         }
 
@@ -671,6 +718,7 @@ Creature* Spawn(Map* map, uint32 entry, Position const& pos, Appearance look = {
         return nullptr;
     if (RoleOf(entry) == Commander)
     {
+        unit->SetUnitFlag(UNIT_FLAG_NON_ATTACKABLE);
         uint32 display = unit->GetCreatureTemplate()->Modelid1;
         if (CreatureModelInfo const* model = sObjectMgr->GetCreatureModelInfo(display))
             look = { 0, uint32(model->gender), display };
@@ -882,9 +930,14 @@ public:
         }
         if (!War.wave)
             War.wave = Wave;
-        Publish("얼라 HQ " + std::to_string(uint32(a->GetHealthPct())) + "% / 병력 " +
+        auto hqStatus = [](Creature* c)
+        {
+            return std::to_string(uint32(c->GetHealthPct())) +
+                (c->HasUnitFlag(UNIT_FLAG_NON_ATTACKABLE) ? "% [보호]" : "% [교전 가능]");
+        };
+        Publish("얼라 HQ " + hqStatus(a) + " / 병력 " +
             TroopStatus(map, War.armies[0]) + " | 호드 HQ " +
-            std::to_string(uint32(h->GetHealthPct())) + "% / 병력 " +
+            hqStatus(h) + " / 병력 " +
             TroopStatus(map, War.armies[1]) + " | 남은 시간 " +
             std::to_string(War.remaining / 1000) + "초");
     }
