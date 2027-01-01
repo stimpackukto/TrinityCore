@@ -1,0 +1,7 @@
+CREATE TABLE IF NOT EXISTS `hillsbrad_war_schedule` (
+  `kst_day` BIGINT UNSIGNED NOT NULL,
+  `start_second` INT UNSIGNED NOT NULL,
+  `started` TINYINT UNSIGNED NOT NULL DEFAULT 0,
+  `notices` TINYINT UNSIGNED NOT NULL DEFAULT 0,
+  PRIMARY KEY (`kst_day`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;

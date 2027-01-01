@@ -1431,6 +1431,8 @@ void Finish(Map* map, std::string const& result, Outcome outcome = Outcome::Canc
     }
     War = Encounter{};
     Announce(map, result);
+    if (outcome != Outcome::Cancel)
+        sWorld->SendGlobalText(result.c_str(), nullptr);
 }
 
 void Start(Map* map)
@@ -1469,7 +1471,78 @@ void Start(Map* map)
     }
     War.running = true;
     Announce(map, "힐스브래드 진영전 시작! 상대 사령관을 처치하세요.");
+    sWorld->SendGlobalText("[힐스브래드] 진영전 시작! 상대 사령관을 처치하세요.", nullptr);
 }
+
+// Unix days shifted by nine hours: independent of the host timezone.
+constexpr uint64 KstOffset = 9 * 3600, DaySeconds = 86400;
+constexpr uint32 Opening = 18 * 3600, Closing = 22 * 3600;
+struct DailySchedule
+{
+    uint64 day = 0;
+    uint32 start = 0, notices = 0;
+    bool started = false, loaded = false;
+    uint32 poll = 0;
+
+    bool Due(uint32 diff)
+    {
+        if (poll > diff) { poll -= diff; return false; }
+        poll = 1000;
+        uint64 now = std::chrono::duration_cast<std::chrono::seconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count() + KstOffset;
+        uint64 today = now / DaySeconds;
+        uint32 second = now % DaySeconds;
+        if (!loaded || day != today)
+        {
+            loaded = false;
+            CharacterDatabase.DirectExecute(("INSERT IGNORE INTO hillsbrad_war_schedule "
+                "(kst_day,start_second) VALUES (" + std::to_string(today) + "," +
+                std::to_string(urand(Opening / 60, Closing / 60) * 60) + ")").c_str());
+            auto row = CharacterDatabase.PQuery("SELECT start_second,started,notices FROM hillsbrad_war_schedule WHERE kst_day={}", today);
+            if (!row) { poll = 60000; return false; }
+            day = today;
+            start = row->Fetch()[0].GetUInt32();
+            started = row->Fetch()[1].GetUInt32() != 0;
+            notices = row->Fetch()[2].GetUInt32();
+            loaded = true;
+        }
+        if (started || second > Closing || War.running)
+            return false;
+        if (second >= start)
+            return true;
+        constexpr uint32 lead[] = {1800,600,300,60};
+        uint32 mask = notices;
+        int latest = -1;
+        for (unsigned i = 0; i < 4; ++i)
+            if (start - second <= lead[i] && !(notices & (1u << i)))
+            { mask |= 1u << i; latest = i; }
+        if (latest >= 0)
+        {
+            CharacterDatabase.DirectExecute(("UPDATE hillsbrad_war_schedule SET notices=" +
+                std::to_string(mask) + " WHERE kst_day=" + std::to_string(day)).c_str());
+            notices = mask;
+            std::string msg = "[힐스브래드] 진영전 시작까지 약 " +
+                std::to_string((start - second + 59) / 60) + "분 남았습니다.";
+            sWorld->SendGlobalText(msg.c_str(), nullptr);
+        }
+        return false;
+    }
+
+    bool Claim()
+    {
+        // Persist before spawning: a crash cannot reopen today's automatic battle.
+        if (!CharacterDatabase.DirectExecuteAndCheckAffectedRows(
+            ("UPDATE hillsbrad_war_schedule SET started=1 WHERE started=0 AND kst_day=" +
+             std::to_string(day)).c_str(), 1))
+        {
+            loaded = false;
+            return false;
+        }
+        started = true;
+        return true;
+    }
+};
+DailySchedule Schedule;
 
 std::string TroopStatus(Map* map, Army const& army)
 {
@@ -1498,9 +1571,12 @@ public:
             command = Pending;
             Pending = Request::None;
         }
-        if (!War.running && command == Request::None)
+        bool automatic = Schedule.Due(diff) && command == Request::None;
+        if (!War.running && command == Request::None && !automatic)
             return;
         Map* map = sMapMgr->FindMap(0, 0);
+        if (!map && automatic)
+            map = sMapMgr->CreateBaseMap(0);
         if (!map)
         {
             War = Encounter{};
@@ -1515,8 +1591,10 @@ public:
                 Publish("진행 중인 진영전이 없습니다.");
             return;
         }
-        if (command == Request::Start && !War.running)
+        if ((command == Request::Start || automatic) && !War.running)
         {
+            if (automatic && !Schedule.Claim())
+                return;
             Start(map);
             return;
         }
