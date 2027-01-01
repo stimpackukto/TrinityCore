@@ -308,6 +308,8 @@ class spell_hillsbrad_field_area : public SpellScript
             if (!War.running || !unit || !unit->IsAlive() || !Inside(unit) || !Inside(caster) ||
                 !caster->IsWithinLOSInMap(unit))
                 return true;
+            if (!friendly && !unit->isTargetableForAttack())
+                return true;
             if (unit->IsPlayer())
                 return friendly || unit != caster->GetVictim() || !caster->IsValidAttackTarget(unit);
             return !InArmy(War.armies[friendly ? side : 1 - side], unit->GetGUID()) ||
@@ -470,7 +472,9 @@ struct npc_hillsbrad_field_war : CreatureAI
 
     bool CanEngage(Unit* target, float range) const
     {
-        return target && target->IsAlive() && target->IsInWorld() && Inside(target) &&
+        // IsAlive() remains true during Feign Death. Use the core's
+        // fake-death-aware check for both acquisition and ongoing attacks.
+        return target && target->IsInWorld() && target->isTargetableForAttack() && Inside(target) &&
             me->GetDistance(target) <= range && me->IsValidAttackTarget(target) &&
             me->CanSeeOrDetect(target) && me->IsWithinLOSInMap(target);
     }
