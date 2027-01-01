@@ -2,6 +2,12 @@
 #include "ScriptMgr.h"
 #include "Chat.h"
 #include "Creature.h"
+#include "DBCFileLoader.h"
+#include "DBCStores.h"
+#include "ItemTemplate.h"
+#include "Random.h"
+#include "World.h"
+#include <unordered_map>
 #include "CreatureAI.h"
 #include "Log.h"
 #include "Map.h"
@@ -38,8 +44,26 @@ constexpr Role Formation[] = {
 constexpr unsigned Limit = sizeof(Formation) / sizeof(Formation[0]), Reinforcements = 3;
 static_assert(BaseOffset < Radius && TowerBypass < Radius && Limit == 12);
 
+// The client caches creature names by entry. Each formation slot owns a
+// male/female pair, with the Alliance block followed by the Horde block.
+constexpr uint32 FirstRecruit = 917700;
+constexpr unsigned SlotsPerSide = Limit * 2;
+bool IsRecruit(uint32 entry)
+{
+    return entry >= FirstRecruit && entry < FirstRecruit + 2 * SlotsPerSide;
+}
+
+uint32 BaseEntry(uint32 entry)
+{
+    if (!IsRecruit(entry))
+        return entry;
+    unsigned index = entry - FirstRecruit;
+    return Entries[Formation[(index % SlotsPerSide) / 2]][index / SlotsPerSide];
+}
+
 Role RoleOf(uint32 entry)
 {
+    entry = BaseEntry(entry);
     for (unsigned i = 0; i < RoleCount; ++i)
         if (entry == Entries[i][0] || entry == Entries[i][1])
             return Role(i);
@@ -64,8 +88,112 @@ void Publish(std::string const& message)
     Report = message;
 }
 
+// WotLK playable races by faction and role. The masks are independent of
+// the NPC stat class, which only controls creature base stats.
+constexpr uint32 RaceBit(uint32 race) { return 1u << race; }
+constexpr uint32 AllianceRaces = RaceBit(RACE_HUMAN) | RaceBit(RACE_DWARF) | RaceBit(RACE_NIGHTELF) |
+    RaceBit(RACE_GNOME) | RaceBit(RACE_DRAENEI);
+constexpr uint32 HordeRaces = RaceBit(RACE_ORC) | RaceBit(RACE_TROLL) | RaceBit(RACE_TAUREN) |
+    RaceBit(RACE_UNDEAD_PLAYER) | RaceBit(RACE_BLOODELF);
+constexpr uint32 Allowed[Commander][2] = {
+    { AllianceRaces, HordeRaces & ~RaceBit(RACE_BLOODELF) },
+    { AllianceRaces & ~RaceBit(RACE_DRAENEI), HordeRaces & ~RaceBit(RACE_TAUREN) },
+    { AllianceRaces & ~(RaceBit(RACE_HUMAN) | RaceBit(RACE_GNOME)), HordeRaces & ~RaceBit(RACE_UNDEAD_PLAYER) },
+    { RaceBit(RACE_HUMAN) | RaceBit(RACE_GNOME) | RaceBit(RACE_DRAENEI),
+      RaceBit(RACE_UNDEAD_PLAYER) | RaceBit(RACE_TROLL) | RaceBit(RACE_BLOODELF) },
+    { AllianceRaces & ~RaceBit(RACE_GNOME),
+      RaceBit(RACE_UNDEAD_PLAYER) | RaceBit(RACE_TROLL) | RaceBit(RACE_BLOODELF) }
+};
+constexpr unsigned RaceLimit = RACE_DRAENEI + 1;
+struct Outfit
+{
+    uint32 display;
+    uint32 armor;
+    bool robe;
+};
+struct Wardrobe
+{
+    std::vector<Outfit> models[RaceLimit][2];
+
+    void Load()
+    {
+        for (auto& race : models)
+            for (auto& group : race)
+                group.clear();
+
+        // The core stores race and sex but skips the equipment fields. Read
+        // the same file once without changing the global DBC layout.
+        DBCFileLoader extra;
+        std::string path = sWorld->GetDataPath() + "dbc/CreatureDisplayInfoExtra.dbc";
+        if (!extra.Load(path.c_str(), "diixxxxxxxxxxxxxxxxxx") || extra.GetCols() != 21 || extra.GetRowSize() != 84)
+        {
+            TC_LOG_ERROR("scripts", "Hillsbrad: cannot read outfits from {}, keeping guard displays", path);
+            return;
+        }
+
+        std::unordered_map<uint32, uint32> rows;
+        for (uint32 i = 0; i < extra.GetNumRows(); ++i)
+            rows.emplace(extra.getRecord(i).getUInt(0), i);
+
+        std::unordered_map<uint32, ItemTemplate const*> clothes;
+        for (auto const& pair : sObjectMgr->GetItemTemplateStore())
+        {
+            ItemTemplate const& item = pair.second;
+            if (item.Class == ITEM_CLASS_ARMOR && item.DisplayInfoID &&
+                (item.InventoryType == INVTYPE_CHEST || item.InventoryType == INVTYPE_ROBE ||
+                 item.InventoryType == INVTYPE_LEGS))
+                clothes.emplace(item.DisplayInfoID, &item);
+        }
+
+        for (CreatureDisplayInfoEntry const* display : sCreatureDisplayInfoStore)
+        {
+            auto row = rows.find(display->ExtendedDisplayInfoID);
+            if (row == rows.end())
+                continue;
+            auto record = extra.getRecord(row->second);
+            uint32 race = record.getUInt(1), sex = record.getUInt(2);
+            if (race >= RaceLimit || sex > 1 || !((AllianceRaces | HordeRaces) & RaceBit(race)))
+                continue;
+            CreatureModelInfo const* model = sObjectMgr->GetCreatureModelInfo(display->ID);
+            if (!model || model->is_trigger || model->gender != int(sex))
+                continue;
+
+            // Fields 8..18 are item displays, not item entries. Require both
+            // chest and leg coverage, or a full robe.
+            ItemTemplate const* chest = nullptr;
+            bool legs = false;
+            for (unsigned slot = 8; slot <= 18; ++slot)
+            {
+                auto item = clothes.find(record.getUInt(slot));
+                if (item == clothes.end())
+                    continue;
+                if (item->second->InventoryType == INVTYPE_LEGS)
+                    legs = true;
+                else
+                    chest = item->second;
+            }
+            if (chest && (legs || chest->InventoryType == INVTYPE_ROBE))
+                models[race][sex].push_back({display->ID, chest->SubClass, chest->InventoryType == INVTYPE_ROBE});
+        }
+
+        for (unsigned race = 1; race < RaceLimit; ++race)
+            if ((AllianceRaces | HordeRaces) & RaceBit(race))
+                TC_LOG_INFO("scripts", "Hillsbrad wardrobe race={} male={} female={}",
+                    race, models[race][0].size(), models[race][1].size());
+    }
+};
+
+Wardrobe Looks;
+
+struct Appearance
+{
+    uint32 race = 0, sex = 0, display = 0;
+};
+
 struct Army
 {
+    ObjectGuid slots[Limit];
+    Appearance looks[Limit];
     ObjectGuid leader;
     std::vector<ObjectGuid> troops;
     unsigned nextSlot = 0;
@@ -109,7 +237,7 @@ void Announce(Map* map, std::string const& message)
 struct npc_hillsbrad_field_war : CreatureAI
 {
     explicit npc_hillsbrad_field_war(Creature* c) : CreatureAI(c),
-        role(RoleOf(c->GetEntry())), side(c->GetEntry() == Entries[role][1]),
+        role(RoleOf(c->GetEntry())), side(BaseEntry(c->GetEntry()) == Entries[role][1]),
         leader(role == Commander) { }
 
     Role const role;
@@ -329,11 +457,11 @@ struct npc_hillsbrad_field_war : CreatureAI
             return;
 
         // Front liners often reach the rogue before the enemy healer does.
-        if (victim && role == Rogue && victim->GetEntry() != Entries[Priest][1 - side] &&
+        if (victim && role == Rogue && BaseEntry(victim->GetEntry()) != Entries[Priest][1 - side] &&
             !victim->GetCharmerOrOwnerPlayerOrPlayerItself())
         {
             if (Unit* priority = SelectEnemy())
-                if (priority->GetEntry() == Entries[Priest][1 - side])
+                if (BaseEntry(priority->GetEntry()) == Entries[Priest][1 - side])
                 {
                     me->AttackStop();
                     victim = nullptr;
@@ -394,11 +522,81 @@ struct npc_hillsbrad_field_war : CreatureAI
     }
 };
 
-Creature* Spawn(Map* map, uint32 entry, Position const& pos)
+Appearance PickLook(Army const& army, unsigned side, unsigned slot)
+{
+    Role role = Formation[slot];
+    static constexpr uint32 preferred[Commander] = {
+        ITEM_SUBCLASS_ARMOR_PLATE, ITEM_SUBCLASS_ARMOR_LEATHER, ITEM_SUBCLASS_ARMOR_MAIL,
+        ITEM_SUBCLASS_ARMOR_CLOTH, ITEM_SUBCLASS_ARMOR_CLOTH
+    };
+    unsigned population[RaceLimit] = {};
+    unsigned sexes[2] = {};
+    for (unsigned i = 0; i < Limit; ++i)
+        if (!army.slots[i].IsEmpty() && army.looks[i].display)
+        {
+            ++population[army.looks[i].race];
+            if (Formation[i] == role)
+                ++sexes[army.looks[i].sex];
+        }
+
+    // Random first gender, then balance each role. Prefer less represented
+    // races, matching armor and displays not worn by a living teammate.
+    unsigned first = sexes[0] == sexes[1] ? urand(0, 1) : unsigned(sexes[0] > sexes[1]);
+    for (unsigned attempt = 0; attempt < 2; ++attempt)
+    {
+        unsigned sex = first ^ attempt;
+        Appearance choice;
+        unsigned best = 1000, ties = 0;
+        for (unsigned race = 1; race < RaceLimit; ++race)
+        {
+            if (!(Allowed[role][side] & RaceBit(race)))
+                continue;
+            for (Outfit const& outfit : Looks.models[race][sex])
+            {
+                unsigned score = population[race] * 4 + (outfit.armor != preferred[role] ? 2 : 0) +
+                    (outfit.robe != (role == Priest || role == Mage) ? 1 : 0);
+                if (army.looks[slot].display == outfit.display)
+                    score += 50;
+                if (score > best)
+                    continue;
+                for (unsigned i = 0; i < Limit; ++i)
+                    if (!army.slots[i].IsEmpty() && army.looks[i].display == outfit.display)
+                    {
+                        score += 100;
+                        break;
+                    }
+                if (score < best)
+                {
+                    best = score;
+                    ties = 0;
+                }
+                if (score == best && urand(1, ++ties) == 1)
+                    choice = { race, sex, outfit.display };
+            }
+        }
+        if (choice.display)
+            return choice;
+    }
+    return {};
+}
+
+Creature* Spawn(Map* map, uint32 entry, Position const& pos, Appearance look = {})
 {
     TempSummon* unit = map->SummonCreature(entry, pos);
     if (!unit)
         return nullptr;
+    if (RoleOf(entry) == Commander)
+    {
+        uint32 display = unit->GetCreatureTemplate()->Modelid1;
+        if (CreatureModelInfo const* model = sObjectMgr->GetCreatureModelInfo(display))
+            look = { 0, uint32(model->gender), display };
+    }
+    if (look.display)
+    {
+        unit->SetNativeDisplayId(look.display);
+        unit->SetDisplayId(look.display);
+        unit->SetGender(Gender(look.sex));
+    }
     unit->SetTempSummonType(TEMPSUMMON_MANUAL_DESPAWN);
     unit->SetReactState(REACT_PASSIVE);
     unit->SetNoCallAssistance(true);
@@ -420,30 +618,39 @@ bool Reinforce(Map* map, unsigned side, unsigned count)
 {
     Army& army = War.armies[side];
     float direction = side ? -1.0f : 1.0f;
-    // Match surviving units to formation slots, then fill gaps round-robin.
-    unsigned alive[RoleCount] = {};
-    for (ObjectGuid guid : army.troops)
-        if (Creature* c = map->GetCreature(guid))
-            ++alive[RoleOf(c->GetEntry())];
+    // Keep each survivor's name and slot across reinforcement waves.
+    for (ObjectGuid& guid : army.slots)
+        if (std::find(army.troops.begin(), army.troops.end(), guid) == army.troops.end())
+            guid.Clear();
     unsigned first = army.nextSlot;
     for (unsigned i = 0; i < Limit && count && army.troops.size() < Limit; ++i)
     {
         unsigned slot = (first + i) % Limit;
         Role role = Formation[slot];
-        if (alive[role])
-        {
-            --alive[role];
+        if (!army.slots[slot].IsEmpty())
             continue;
-        }
         Position pos;
         if (!Ground(map, pos, army.base.GetPositionX() + direction * (14.0f - 4.0f * (slot / 4)),
             Y + (float(slot % 4) - 1.5f) * 3.5f, army.base.GetOrientation()))
             return false;
-        Creature* unit = Spawn(map, Entries[role][side], pos);
+        Appearance look = PickLook(army, side, slot);
+        uint32 entry = Entries[role][side];
+        if (look.display)
+        {
+            uint32 recruit = FirstRecruit + side * SlotsPerSide + slot * 2 + look.sex;
+            CreatureTemplate const* info = sObjectMgr->GetCreatureTemplate(recruit);
+            if (info && info->ScriptID && info->ScriptID == sObjectMgr->GetScriptId("npc_hillsbrad_field_war"))
+                entry = recruit;
+            else
+                TC_LOG_ERROR("scripts", "Hillsbrad: missing or conflicting recruit {}, using {}", recruit, entry);
+        }
+        Creature* unit = Spawn(map, entry, pos, look);
         --count;
         army.nextSlot = (slot + 1) % Limit;
         if (!unit)
             return false;
+        army.slots[slot] = unit->GetGUID();
+        army.looks[slot] = look;
         army.troops.push_back(unit->GetGUID());
     }
     return true;
@@ -512,6 +719,8 @@ class hillsbrad_war_world final : public WorldScript
 {
 public:
     hillsbrad_war_world() : WorldScript("hillsbrad_war_world") { }
+    void OnStartup() override { Looks.Load(); }
+
     // World::Update invokes this after map workers have completed. This core
     // dispatches only the first WorldMapScript for each map id.
     void OnUpdate(uint32 diff) override
