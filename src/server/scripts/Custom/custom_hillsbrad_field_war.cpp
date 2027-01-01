@@ -205,6 +205,9 @@ struct Encounter
     bool running = false;
     uint32 remaining = Duration, wave = Wave, check = 0;
     Army armies[2];
+    // Record the remaining battle time at impact. Spell damage does not
+    // always establish a persistent attacker link.
+    std::unordered_map<ObjectGuid, uint32> lastHit;
     Position waypoint;
 };
 Encounter War;
@@ -281,8 +284,17 @@ struct npc_hillsbrad_field_war : CreatureAI
             damage = 0;
             return;
         }
+        if (damage)
+            War.lastHit[me->GetGUID()] = War.remaining;
         if (attacker->GetCharmerOrOwnerPlayerOrPlayerItself())
             aggressor = attacker->GetGUID();
+    }
+
+    void DamageDealt(Unit* victim, uint32& damage, DamageEffectType) override
+    {
+        if (damage && victim && victim->IsPlayer() && me->GetMapId() == 0 &&
+            War.running && Inside(me) && Enemy(victim))
+            War.lastHit[victim->GetGUID()] = War.remaining;
     }
 
     bool Ranged() const { return role == Hunter || role == Mage || role == Priest; }
@@ -355,20 +367,54 @@ struct npc_hillsbrad_field_war : CreatureAI
         return best;
     }
 
-    bool Heal()
+    bool UnderAttack(Unit* ally) const
     {
-        Creature* ally = nullptr;
-        float lowest = 85.0f;
-        for (ObjectGuid guid : War.armies[side].troops)
+        auto hit = War.lastHit.find(ally->GetGUID());
+        if (hit != War.lastHit.end() && hit->second - War.remaining <= 3000)
+            return true;
+        for (Unit* attacker : ally->getAttackers())
+            if (Enemy(attacker))
+                return true;
+        return false;
+    }
+
+    bool Heal(bool allowRoutine)
+    {
+        Unit* ally = nullptr;
+        bool urgent = false;
+        float lowest = 100.0f;
+        auto consider = [&](Unit* candidate, bool troop)
         {
-            Creature* c = me->GetMap()->GetCreature(guid);
-            if (c && c->IsAlive() && Inside(c) && c->GetHealthPct() < lowest &&
-                me->GetDistance(c) <= 30.0f && me->IsWithinLOSInMap(c))
-            {
-                lowest = c->GetHealthPct();
-                ally = c;
-            }
-        }
+            if (!candidate || !candidate->IsAlive() || !candidate->IsInWorld() ||
+                !Inside(candidate) || candidate->IsFullHealth())
+                return;
+            float distance = me->GetDistance(candidate);
+            float health = candidate->GetHealthPct();
+            bool pressured = distance <= AggroRange() && UnderAttack(candidate);
+            // Preserve routine healing for ordinary troops outside the
+            // priority window. Only threatened players and HQs get support.
+            if (!pressured && (!allowRoutine || !troop || health >= 85.0f || distance > 30.0f))
+                return;
+            if ((urgent && !pressured) || (urgent == pressured && health >= lowest))
+                return;
+            if (!me->IsValidAssistTarget(candidate) || !me->CanSeeOrDetect(candidate) ||
+                !me->IsWithinLOSInMap(candidate))
+                return;
+            urgent = pressured;
+            lowest = health;
+            ally = candidate;
+        };
+
+        Army const& army = War.armies[side];
+        for (ObjectGuid guid : army.troops)
+            consider(me->GetMap()->GetCreature(guid), true);
+        consider(me->GetMap()->GetCreature(army.leader), false);
+        std::vector<Player*> players;
+        me->GetPlayerListInGrid(players, AggroRange());
+        for (Player* player : players)
+            if (player && player->GetTeamId() == side && !player->IsGameMaster())
+                consider(player, false);
+
         if (!ally)
             return false;
         bool protect = lowest < 50.0f && !special && !ally->HasAura(Shield) && !ally->HasAura(WeakenedSoul);
@@ -515,9 +561,9 @@ struct npc_hillsbrad_field_war : CreatureAI
                 }
             }
 
-            // Open with Smite on a player, then allow at most one heal
-            // between attacks. Do not reset spell cooldowns on retarget.
-            if (role == Priest && !action && (!victim || !priestAttackDue) && Heal())
+            // Urgent healing always takes the next available action, even
+            // on first contact or immediately after another heal.
+            if (role == Priest && !action && Heal(!victim || !priestAttackDue))
             {
                 priestAttackDue = victim && victim->IsPlayer();
                 return;
@@ -802,6 +848,13 @@ public:
             return;
         }
         War.check = 1000;
+        for (auto it = War.lastHit.begin(); it != War.lastHit.end();)
+        {
+            if (it->second - War.remaining > 3000)
+                it = War.lastHit.erase(it);
+            else
+                ++it;
+        }
         Creature* a = map->GetCreature(War.armies[0].leader);
         Creature* h = map->GetCreature(War.armies[1].leader);
         if (!a || !h)
