@@ -244,6 +244,7 @@ struct npc_hillsbrad_field_war : CreatureAI
     unsigned const side;
     bool const leader;
     bool passed = false;
+    bool priestAttackDue = false;
     uint32 think = 0, retry = 0, action = 0, special = 0, retreat = 0;
     ObjectGuid aggressor;
 
@@ -293,6 +294,34 @@ struct npc_hillsbrad_field_war : CreatureAI
             me->CanSeeOrDetect(target) && me->IsWithinLOSInMap(target);
     }
 
+    float AggroRange() const
+    {
+        if (leader)
+            return 8.0f;
+        return role == Warrior ? 23.0f : 28.0f;
+    }
+
+    // Check nearby players even while fighting an NPC. Keep an eligible
+    // player locked to avoid switching on every small change in distance.
+    Player* SelectPlayer(Unit* victim)
+    {
+        float range = AggroRange();
+        if (victim && victim->IsPlayer() && me->GetDistance(victim) <= range)
+            return victim->ToPlayer(); // already validated in UpdateAI
+
+        std::vector<Player*> players;
+        me->GetPlayerListInGrid(players, range);
+        Player* best = nullptr;
+        for (Player* player : players)
+        {
+            if (!Enemy(player) || !CanEngage(player, range) || (leader && !me->IsWithinMeleeRange(player)))
+                continue;
+            best = player;
+            range = me->GetDistance(player);
+        }
+        return best;
+    }
+
     // Keep the encounter self-contained. No ambient creatures or bystanders
     // are picked up by the mage's multi-target attack.
     Unit* SelectEnemy()
@@ -307,7 +336,7 @@ struct npc_hillsbrad_field_war : CreatureAI
 
         auto consider = [&](Creature* candidate)
         {
-            if (!CanEngage(candidate, leader ? 8.0f : Ranged() || role == Rogue ? 28.0f : 23.0f) ||
+            if (!CanEngage(candidate, AggroRange()) ||
                 (leader && !me->IsWithinMeleeRange(candidate)))
                 return;
             float distance = me->GetDistance(candidate);
@@ -428,6 +457,8 @@ struct npc_hillsbrad_field_war : CreatureAI
             }
         }
         me->CastSpell(victim, role == Hunter ? Shoot : role == Mage ? Frostbolt : Smite, true);
+        if (role == Priest)
+            priestAttackDue = false;
         action = role == Hunter ? 2000 : 3000;
     }
 
@@ -453,23 +484,21 @@ struct npc_hillsbrad_field_war : CreatureAI
             victim = nullptr;
         }
 
-        if (role == Priest && Inside(me) && !action && Heal())
-            return;
+        if (Inside(me))
+        {
+            Unit* target = SelectPlayer(victim);
+            if (!target && !victim)
+                target = SelectEnemy();
+            else if (!target && victim && role == Rogue && !victim->GetCharmerOrOwnerPlayerOrPlayerItself() &&
+                BaseEntry(victim->GetEntry()) != Entries[Priest][1 - side])
+            {
+                // The enemy healer can arrive after the front line.
+                if (Unit* priority = SelectEnemy())
+                    if (BaseEntry(priority->GetEntry()) == Entries[Priest][1 - side])
+                        target = priority;
+            }
 
-        // Front liners often reach the rogue before the enemy healer does.
-        if (victim && role == Rogue && BaseEntry(victim->GetEntry()) != Entries[Priest][1 - side] &&
-            !victim->GetCharmerOrOwnerPlayerOrPlayerItself())
-        {
-            if (Unit* priority = SelectEnemy())
-                if (BaseEntry(priority->GetEntry()) == Entries[Priest][1 - side])
-                {
-                    me->AttackStop();
-                    victim = nullptr;
-                }
-        }
-        if (!victim && Inside(me))
-        {
-            if (Unit* target = SelectEnemy())
+            if (target && target != victim)
             {
                 me->SetNoCallAssistance(true);
                 if (me->Attack(target, !Ranged()))
@@ -481,8 +510,17 @@ struct npc_hillsbrad_field_war : CreatureAI
                     else if (role == Warrior)
                         me->GetMotionMaster()->MoveChase(target);
                     victim = target;
-                    retry = 0;
+                    retry = retreat = 0;
+                    priestAttackDue = role == Priest && target->IsPlayer();
                 }
+            }
+
+            // Open with Smite on a player, then allow at most one heal
+            // between attacks. Do not reset spell cooldowns on retarget.
+            if (role == Priest && !action && (!victim || !priestAttackDue) && Heal())
+            {
+                priestAttackDue = victim && victim->IsPlayer();
+                return;
             }
         }
         if (victim)
