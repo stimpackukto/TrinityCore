@@ -26,10 +26,32 @@ using namespace Trinity::ChatCommands;
 constexpr float X = -335.073120f, Y = -697.704712f, Z = 57.168789f;
 constexpr float Radius = 100.0f, BaseOffset = 80.0f, TowerBypass = 22.0f;
 constexpr uint32 Duration = 1200000, Wave = 30000;
-constexpr unsigned Initial = 6, Reinforcements = 3, Limit = 15;
-constexpr uint32 Soldier[2] = { 917610, 917611 };
-constexpr uint32 Commander[2] = { 917612, 917613 };
-static_assert(BaseOffset < Radius && TowerBypass < Radius && Initial <= Limit);
+enum Role : unsigned { Warrior, Rogue, Hunter, Mage, Priest, Commander, RoleCount };
+constexpr uint32 Entries[RoleCount][2] = {
+    { 917610, 917611 }, { 917614, 917615 }, { 917616, 917617 },
+    { 917618, 917619 }, { 917620, 917621 }, { 917612, 917613 }
+};
+// Front row first. Each slot retains its role when a reinforcement arrives.
+constexpr Role Formation[] = {
+    Warrior, Warrior, Warrior, Warrior, Rogue, Hunter, Hunter, Rogue, Mage, Priest, Priest, Mage
+};
+constexpr unsigned Limit = sizeof(Formation) / sizeof(Formation[0]), Reinforcements = 3;
+static_assert(BaseOffset < Radius && TowerBypass < Radius && Limit == 12);
+
+Role RoleOf(uint32 entry)
+{
+    for (unsigned i = 0; i < RoleCount; ++i)
+        if (entry == Entries[i][0] || entry == Entries[i][1])
+            return Role(i);
+    return Commander;
+}
+
+enum Spells : uint32
+{
+    Charge = 100, Overpower = 7384, Stealth = 1784, SinisterStrike = 26862,
+    Shoot = 6660, Frostbolt = 27071, Fireball = 27070,
+    FlashHeal = 48071, Shield = 48066, WeakenedSoul = 6788, Smite = 25364
+};
 
 enum class Request { None, Start, Stop };
 std::mutex Control;
@@ -46,6 +68,7 @@ struct Army
 {
     ObjectGuid leader;
     std::vector<ObjectGuid> troops;
+    unsigned nextSlot = 0;
     Position base;
 };
 
@@ -86,13 +109,14 @@ void Announce(Map* map, std::string const& message)
 struct npc_hillsbrad_field_war : CreatureAI
 {
     explicit npc_hillsbrad_field_war(Creature* c) : CreatureAI(c),
-        side(c->GetEntry() == Soldier[1] || c->GetEntry() == Commander[1]),
-        leader(c->GetEntry() == Commander[side]) { }
+        role(RoleOf(c->GetEntry())), side(c->GetEntry() == Entries[role][1]),
+        leader(role == Commander) { }
 
+    Role const role;
     unsigned const side;
     bool const leader;
     bool passed = false;
-    uint32 think = 0, retry = 0;
+    uint32 think = 0, retry = 0, action = 0, special = 0, retreat = 0;
     ObjectGuid aggressor;
 
     void MoveInLineOfSight(Unit*) override { }
@@ -132,27 +156,41 @@ struct npc_hillsbrad_field_war : CreatureAI
             aggressor = attacker->GetGUID();
     }
 
+    bool Ranged() const { return role == Hunter || role == Mage || role == Priest; }
+
+    bool CanEngage(Unit* target, float range) const
+    {
+        return target && target->IsAlive() && target->IsInWorld() && Inside(target) &&
+            me->GetDistance(target) <= range && me->IsValidAttackTarget(target) &&
+            me->CanSeeOrDetect(target) && me->IsWithinLOSInMap(target);
+    }
+
+    // Keep the encounter self-contained. No ambient creatures or bystanders
+    // are picked up by the mage's multi-target attack.
     Unit* SelectEnemy()
     {
         Unit* best = nullptr;
-        float range = leader ? 8.0f : 23.0f;
-        auto consider = [&](Unit* candidate)
-        {
-            if (!candidate || !candidate->IsAlive() || !Inside(candidate))
-                return;
-            float distance = me->GetDistance(candidate);
-            if (distance > range || (leader && !me->IsWithinMeleeRange(candidate)) ||
-                !me->IsValidAttackTarget(candidate) || !me->IsWithinLOSInMap(candidate))
-                return;
-            best = candidate;
-            range = distance;
-        };
+        float score = 1000.0f;
         if (!aggressor.IsEmpty())
             if (Unit* unit = ObjectAccessor::GetUnit(*me, aggressor))
-                if (Enemy(unit))
-                    consider(unit);
-        if (best)
-            return best;
+                if (Enemy(unit) && CanEngage(unit, leader ? 8.0f : 28.0f) &&
+                    (!leader || me->IsWithinMeleeRange(unit)))
+                    return unit;
+
+        auto consider = [&](Creature* candidate)
+        {
+            if (!CanEngage(candidate, leader ? 8.0f : Ranged() || role == Rogue ? 28.0f : 23.0f) ||
+                (leader && !me->IsWithinMeleeRange(candidate)))
+                return;
+            float distance = me->GetDistance(candidate);
+            if (role == Rogue && RoleOf(candidate->GetEntry()) == Priest)
+                distance -= 32.0f;
+            if (distance < score)
+            {
+                best = candidate;
+                score = distance;
+            }
+        };
         Army const& other = War.armies[1 - side];
         for (ObjectGuid guid : other.troops)
             consider(me->GetMap()->GetCreature(guid));
@@ -160,36 +198,159 @@ struct npc_hillsbrad_field_war : CreatureAI
         return best;
     }
 
+    bool Heal()
+    {
+        Creature* ally = nullptr;
+        float lowest = 85.0f;
+        for (ObjectGuid guid : War.armies[side].troops)
+        {
+            Creature* c = me->GetMap()->GetCreature(guid);
+            if (c && c->IsAlive() && Inside(c) && c->GetHealthPct() < lowest &&
+                me->GetDistance(c) <= 30.0f && me->IsWithinLOSInMap(c))
+            {
+                lowest = c->GetHealthPct();
+                ally = c;
+            }
+        }
+        if (!ally)
+            return false;
+        bool protect = lowest < 50.0f && !special && !ally->HasAura(Shield) && !ally->HasAura(WeakenedSoul);
+        me->CastSpell(ally, protect ? Shield : FlashHeal, true);
+        if (protect)
+            special = 12000;
+        action = 3000;
+        return true;
+    }
+
+    void Fight(Unit* victim)
+    {
+        float distance = me->GetDistance(victim);
+        if (!Ranged())
+        {
+            if (role == Warrior && !special && distance >= 8.0f && distance <= 22.0f)
+            {
+                me->CastSpell(victim, Charge, true);
+                special = 15000;
+                return;
+            }
+            if (!leader && !action && me->IsWithinMeleeRange(victim))
+            {
+                if (role == Rogue)
+                    me->RemoveAurasDueToSpell(Stealth);
+                me->CastSpell(victim, role == Warrior ? Overpower : SinisterStrike, true);
+                action = role == Warrior ? 6000 : 4000;
+            }
+            DoMeleeAttackIfReady();
+            return;
+        }
+
+        if (role == Hunter && distance < 7.0f && !special)
+        {
+            Position back = me->GetPosition();
+            me->MovePositionToFirstCollision(back, 10.0f, me->GetRelativeAngle(victim) + 3.141593f);
+            special = 5000;
+            if (back.GetExactDist2d(X, Y) <= Radius && back.GetExactDist2d(me) > 3.0f &&
+                std::abs(back.GetPositionZ() - me->GetPositionZ()) < 5.0f)
+            {
+                me->GetMotionMaster()->Clear();
+                me->GetMotionMaster()->MovePoint(4, back);
+                retreat = 1500;
+                return;
+            }
+        }
+        if (retreat)
+            return;
+        if (distance > 26.0f)
+        {
+            if (!retry)
+            {
+                me->GetMotionMaster()->MoveChase(victim, 17.0f);
+                retry = 2000;
+            }
+            return;
+        }
+        if (!me->IsStopped() || me->GetMotionMaster()->GetCurrentMovementGeneratorType() == CHASE_MOTION_TYPE)
+        {
+            me->GetMotionMaster()->Clear();
+            me->StopMoving();
+        }
+        if (action)
+            return;
+
+        me->SetFacingToObject(victim);
+        if (role == Mage && !special)
+        {
+            std::vector<Creature*> nearby;
+            for (ObjectGuid guid : War.armies[1 - side].troops)
+            {
+                Creature* c = me->GetMap()->GetCreature(guid);
+                if (c && c != victim && c->GetDistance(victim) <= 8.0f && CanEngage(c, 26.0f))
+                    nearby.push_back(c);
+                if (nearby.size() == 2)
+                    break;
+            }
+            if (nearby.size() == 2)
+            {
+                for (Creature* c : nearby)
+                    me->CastSpell(c, Fireball, true);
+                me->CastSpell(victim, Fireball, true);
+                special = 10000;
+                action = 3000;
+                return;
+            }
+        }
+        me->CastSpell(victim, role == Hunter ? Shoot : role == Mage ? Frostbolt : Smite, true);
+        action = role == Hunter ? 2000 : 3000;
+    }
+
     void UpdateAI(uint32 diff) override
     {
         if (me->GetMapId() != 0 || !War.running || !me->IsAlive())
             return;
-        retry = retry > diff ? retry - diff : 0;
+        for (uint32* timer : { &retry, &action, &special, &retreat })
+            *timer = *timer > diff ? *timer - diff : 0;
         if (think > diff)
         {
             think -= diff;
             return;
         }
         think = 500;
+        if (me->HasUnitState(UNIT_STATE_STUNNED | UNIT_STATE_CONFUSED | UNIT_STATE_FLEEING | UNIT_STATE_CASTING))
+            return;
         Unit* victim = me->GetVictim();
-        if (victim && (!Inside(me) || !Enemy(victim) || me->GetDistance(victim) > 32.0f ||
-            !me->IsValidAttackTarget(victim) || !me->IsWithinLOSInMap(victim) ||
+        if (victim && (!Inside(me) || !Enemy(victim) || !CanEngage(victim, 32.0f) ||
             (leader && !me->IsWithinMeleeRange(victim))))
         {
             EnterEvadeMode(EVADE_REASON_NO_HOSTILES);
             victim = nullptr;
         }
 
+        if (role == Priest && Inside(me) && !action && Heal())
+            return;
+
+        // Front liners often reach the rogue before the enemy healer does.
+        if (victim && role == Rogue && victim->GetEntry() != Entries[Priest][1 - side] &&
+            !victim->GetCharmerOrOwnerPlayerOrPlayerItself())
+        {
+            if (Unit* priority = SelectEnemy())
+                if (priority->GetEntry() == Entries[Priest][1 - side])
+                {
+                    me->AttackStop();
+                    victim = nullptr;
+                }
+        }
         if (!victim && Inside(me))
         {
             if (Unit* target = SelectEnemy())
             {
                 me->SetNoCallAssistance(true);
-                if (me->Attack(target, true))
+                if (me->Attack(target, !Ranged()))
                 {
                     me->GetMotionMaster()->Clear();
                     me->StopMoving();
-                    if (!leader)
+                    if (role == Rogue)
+                        me->GetMotionMaster()->MoveChase(target, 0.0f, 3.141593f);
+                    else if (role == Warrior)
                         me->GetMotionMaster()->MoveChase(target);
                     victim = target;
                     retry = 0;
@@ -198,7 +359,7 @@ struct npc_hillsbrad_field_war : CreatureAI
         }
         if (victim)
         {
-            DoMeleeAttackIfReady();
+            Fight(victim);
             return;
         }
 
@@ -214,6 +375,11 @@ struct npc_hillsbrad_field_war : CreatureAI
             return;
         }
 
+        if (role == Rogue && !special && !me->HasAura(Stealth))
+        {
+            me->CastSpell(me, Stealth, true);
+            special = 20000;
+        }
         if (!passed && me->GetExactDist(War.waypoint) <= 5.0f)
         {
             passed = true;
@@ -239,6 +405,13 @@ Creature* Spawn(Map* map, uint32 entry, Position const& pos)
     unit->SetPvP(true);
     unit->SetWalk(false);
     unit->SetHomePosition(pos);
+    static constexpr uint32 weapons[RoleCount] = { 25, 2092, 25, 35, 36, 25 };
+    Role role = RoleOf(entry);
+    unit->SetVirtualItem(0, weapons[role]);
+    if (role == Rogue || role == Warrior || role == Commander)
+        unit->SetVirtualItem(1, role == Rogue ? 2092 : 2362);
+    if (role == Hunter)
+        unit->SetVirtualItem(2, 2504);
     unit->setActive(true);
     return unit;
 }
@@ -247,13 +420,28 @@ bool Reinforce(Map* map, unsigned side, unsigned count)
 {
     Army& army = War.armies[side];
     float direction = side ? -1.0f : 1.0f;
-    for (unsigned i = 0; i < count && army.troops.size() < Limit; ++i)
+    // Match surviving units to formation slots, then fill gaps round-robin.
+    unsigned alive[RoleCount] = {};
+    for (ObjectGuid guid : army.troops)
+        if (Creature* c = map->GetCreature(guid))
+            ++alive[RoleOf(c->GetEntry())];
+    unsigned first = army.nextSlot;
+    for (unsigned i = 0; i < Limit && count && army.troops.size() < Limit; ++i)
     {
+        unsigned slot = (first + i) % Limit;
+        Role role = Formation[slot];
+        if (alive[role])
+        {
+            --alive[role];
+            continue;
+        }
         Position pos;
-        if (!Ground(map, pos, army.base.GetPositionX() + direction * (5.0f + 3.0f * (i / 3)),
-            Y + (float(i % 3) - 1.0f) * 3.5f, army.base.GetOrientation()))
+        if (!Ground(map, pos, army.base.GetPositionX() + direction * (14.0f - 4.0f * (slot / 4)),
+            Y + (float(slot % 4) - 1.5f) * 3.5f, army.base.GetOrientation()))
             return false;
-        Creature* unit = Spawn(map, Soldier[side], pos);
+        Creature* unit = Spawn(map, Entries[role][side], pos);
+        --count;
+        army.nextSlot = (slot + 1) % Limit;
         if (!unit)
             return false;
         army.troops.push_back(unit->GetGUID());
@@ -282,11 +470,14 @@ void Finish(Map* map, std::string const& result)
 
 void Start(Map* map)
 {
-    for (uint32 entry : { Soldier[0], Soldier[1], Commander[0], Commander[1] })
+    for (auto const& pair : Entries)
     {
-        CreatureTemplate const* info = sObjectMgr->GetCreatureTemplate(entry);
-        if (!info || !info->ScriptID || info->ScriptID != sObjectMgr->GetScriptId("npc_hillsbrad_field_war"))
-            return Announce(map, "진영전 시작 실패 - NPC 템플릿과 스크립트 연결을 확인하세요.");
+        for (uint32 entry : pair)
+        {
+            CreatureTemplate const* info = sObjectMgr->GetCreatureTemplate(entry);
+            if (!info || !info->ScriptID || info->ScriptID != sObjectMgr->GetScriptId("npc_hillsbrad_field_war"))
+                return Announce(map, "진영전 시작 실패 - NPC " + std::to_string(entry) + " 템플릿과 스크립트 연결을 확인하세요.");
+        }
     }
     if (!Ground(map, War.waypoint, X, Y + TowerBypass, 0.0f))
         return Finish(map, "진영전 시작 실패 - 중앙 경유지 높이 오류");
@@ -295,15 +486,26 @@ void Start(Map* map)
         Army& army = War.armies[side];
         if (!Ground(map, army.base, X + (side ? BaseOffset : -BaseOffset), Y, side ? 3.141593f : 0.0f))
             return Finish(map, "진영전 시작 실패 - HQ 높이 오류");
-        Creature* c = Spawn(map, Commander[side], army.base);
+        Creature* c = Spawn(map, Entries[Commander][side], army.base);
         if (!c)
             return Finish(map, "진영전 시작 실패 - 사령관 소환 오류");
         army.leader = c->GetGUID();
-        if (!Reinforce(map, side, Initial))
+        if (!Reinforce(map, side, Limit))
             return Finish(map, "진영전 시작 실패 - 병력 소환 오류");
     }
     War.running = true;
     Announce(map, "힐스브래드 진영전 시작! 상대 사령관을 처치하세요.");
+}
+
+std::string TroopStatus(Map* map, Army const& army)
+{
+    unsigned counts[RoleCount] = {};
+    for (ObjectGuid guid : army.troops)
+        if (Creature* c = map->GetCreature(guid))
+            ++counts[RoleOf(c->GetEntry())];
+    return std::to_string(army.troops.size()) + " (전사 " + std::to_string(counts[Warrior]) +
+        " 도적 " + std::to_string(counts[Rogue]) + " 사냥꾼 " + std::to_string(counts[Hunter]) +
+        " 마법사 " + std::to_string(counts[Mage]) + " 사제 " + std::to_string(counts[Priest]) + ")";
 }
 
 class hillsbrad_war_world final : public WorldScript
@@ -381,9 +583,9 @@ public:
         if (!War.wave)
             War.wave = Wave;
         Publish("얼라 HQ " + std::to_string(uint32(a->GetHealthPct())) + "% / 병력 " +
-            std::to_string(War.armies[0].troops.size()) + " | 호드 HQ " +
+            TroopStatus(map, War.armies[0]) + " | 호드 HQ " +
             std::to_string(uint32(h->GetHealthPct())) + "% / 병력 " +
-            std::to_string(War.armies[1].troops.size()) + " | 남은 시간 " +
+            TroopStatus(map, War.armies[1]) + " | 남은 시간 " +
             std::to_string(War.remaining / 1000) + "초");
     }
 };
