@@ -1,4 +1,6 @@
 // Hillsbrad field war. All encounter state and world objects belong to map 0.
+#include "Config.h"
+#include "CustomRP.h"
 #include "DatabaseEnv.h"
 #include "WorldSession.h"
 #include <chrono>
@@ -1524,6 +1526,10 @@ struct DailySchedule
             std::string msg = "[힐스브래드] 진영전 시작까지 약 " +
                 std::to_string((start - second + 59) / 60) + "분 남았습니다.";
             sWorld->SendGlobalText(msg.c_str(), nullptr);
+            // Only the 30-minute notice uses the shared battlefield push category.
+            // If the server missed that window, do not send a late push.
+            if (latest == 0 && sConfigMgr->GetIntDefault("RealmID", 0) == 1)
+                SendFcmCategory(3, "outdoor_pvp", "[힐스브래드] 야외전장 시작 안내", msg, 0);
         }
         return false;
     }
