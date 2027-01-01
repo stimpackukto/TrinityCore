@@ -6248,6 +6248,10 @@ SpellCastResult Spell::CheckCast(bool strict, uint32* param1 /*= nullptr*/, uint
             }
             case SPELL_AURA_PERIODIC_MANA_LEECH:
             {
+                // Skull of Impending Doom applies mana leech to the caster implicitly.
+                if (m_spellInfo->Id == 5024)
+                    break;
+
                 if (spellEffectInfo.IsTargetingArea())
                     break;
 
