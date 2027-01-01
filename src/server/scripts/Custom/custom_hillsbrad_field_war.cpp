@@ -1,5 +1,7 @@
 // Hillsbrad field war. All encounter state and world objects belong to map 0.
 #include "ScriptMgr.h"
+#include "Spell.h"
+#include "SpellInfo.h"
 #include "Chat.h"
 #include "Creature.h"
 #include "DBCFileLoader.h"
@@ -73,7 +75,7 @@ Role RoleOf(uint32 entry)
 
 enum Spells : uint32
 {
-    Charge = 100, Overpower = 7384, Stealth = 1784, SinisterStrike = 26862,
+    Charge = 100, Overpower = 7384, Stealth = 1784, CheapShot = 1833, SinisterStrike = 26862,
     Shoot = 6660, Frostbolt = 27071, Fireball = 27070,
     FlashHeal = 48071, Shield = 48066, WeakenedSoul = 6788, Smite = 25364
 };
@@ -201,6 +203,9 @@ struct Army
     Position base;
 };
 
+constexpr uint32 RogueStunCooldown = 12000, StunSpacing = 6000, HealerWindow = 8000;
+using BattleTimes = std::unordered_map<ObjectGuid, uint32>;
+
 struct Encounter
 {
     bool running = false;
@@ -208,7 +213,7 @@ struct Encounter
     Army armies[2];
     // Record the remaining battle time at impact. Spell damage does not
     // always establish a persistent attacker link.
-    std::unordered_map<ObjectGuid, uint32> lastHit;
+    BattleTimes lastHit, lastHeal, lastStun;
     Position waypoint;
 };
 Encounter War;
@@ -249,6 +254,7 @@ struct npc_hillsbrad_field_war : CreatureAI
     bool const leader;
     bool passed = false;
     bool priestAttackDue = false;
+    uint32 stunCooldown = 0;
     uint32 think = 0, retry = 0, action = 0, special = 0, retreat = 0;
     ObjectGuid aggressor;
 
@@ -344,6 +350,14 @@ struct npc_hillsbrad_field_war : CreatureAI
             War.lastHit[victim->GetGUID()] = War.remaining;
     }
 
+    void HealReceived(Unit* healer, uint32& amount) override
+    {
+        // Record support for a field unit, not the player's class or self-healing.
+        if (amount && War.running && me->GetMapId() == 0 && Inside(me) && healer && healer->IsPlayer() &&
+            healer->ToPlayer()->GetTeamId() == side && Inside(healer))
+            War.lastHeal[healer->GetGUID()] = War.remaining;
+    }
+
     bool Ranged() const { return role == Hunter || role == Mage || role == Priest; }
 
     bool CanEngage(Unit* target, float range) const
@@ -378,6 +392,61 @@ struct npc_hillsbrad_field_war : CreatureAI
             best = player;
             range = me->GetDistance(player);
         }
+        return best;
+    }
+
+    bool IsHealer(Unit* unit) const
+    {
+        if (!unit->IsPlayer())
+            return BaseEntry(unit->GetEntry()) == Entries[Priest][1 - side];
+
+        auto recent = War.lastHeal.find(unit->GetGUID());
+        if (recent != War.lastHeal.end() && recent->second - War.remaining < HealerWindow)
+            return true;
+        if (Spell* spell = unit->GetCurrentSpell(CURRENT_GENERIC_SPELL))
+            if (Unit* ally = spell->m_targets.GetUnitTarget())
+                return ally != unit && Inside(ally) && spell->GetSpellInfo()->HasEffect(SPELL_EFFECT_HEAL);
+        return false;
+    }
+
+    bool StunBlocked(Unit* unit) const
+    {
+        auto last = War.lastStun.find(unit->GetGUID());
+        return unit->HasUnitState(UNIT_STATE_STUNNED) ||
+            (last != War.lastStun.end() && last->second - War.remaining < StunSpacing);
+    }
+
+    Unit* SelectHealer(Unit* victim)
+    {
+        Unit* best = nullptr;
+        float score = 1000.0f;
+        auto consider = [&](Unit* candidate)
+        {
+            if (!Enemy(candidate) || !IsHealer(candidate) || StunBlocked(candidate) ||
+                !CanEngage(candidate, AggroRange()))
+                return;
+            float cost = me->GetDistance(candidate);
+            // Split the two rogues across healers before doubling up.
+            for (Unit* attacker : candidate->getAttackers())
+                if (attacker != me && BaseEntry(attacker->GetEntry()) == Entries[Rogue][side])
+                {
+                    cost += 64.0f;
+                    break;
+                }
+            if (candidate == victim)
+                cost -= 5.0f;
+            if (cost < score)
+            {
+                score = cost;
+                best = candidate;
+            }
+        };
+        for (ObjectGuid guid : War.armies[1 - side].troops)
+            consider(me->GetMap()->GetCreature(guid));
+        std::vector<Player*> players;
+        me->GetPlayerListInGrid(players, AggroRange());
+        for (Player* player : players)
+            consider(player);
         return best;
     }
 
@@ -485,6 +554,27 @@ struct npc_hillsbrad_field_war : CreatureAI
                 special = 15000;
                 return;
             }
+            if (role == Rogue && IsHealer(victim))
+            {
+                if (!me->IsWithinMeleeRange(victim))
+                    return;
+                if (!stunCooldown && !StunBlocked(victim))
+                {
+                    me->SetFacingToObject(victim);
+                    if (me->CastSpell(victim, CheapShot, true) == SPELL_CAST_OK)
+                    {
+                        War.lastStun[victim->GetGUID()] = War.remaining;
+                        stunCooldown = RogueStunCooldown;
+                        me->RemoveAurasDueToSpell(Stealth);
+                        return;
+                    }
+                    stunCooldown = 1000;
+                }
+                // Save special attacks for non-healers.
+                me->RemoveAurasDueToSpell(Stealth);
+                DoMeleeAttackIfReady();
+                return;
+            }
             if (!leader && !action && me->IsWithinMeleeRange(victim))
             {
                 if (role == Rogue)
@@ -561,7 +651,7 @@ struct npc_hillsbrad_field_war : CreatureAI
     {
         if (me->GetMapId() != 0 || !War.running || !me->IsAlive())
             return;
-        for (uint32* timer : { &retry, &action, &special, &retreat })
+        for (uint32* timer : { &retry, &action, &special, &retreat, &stunCooldown })
             *timer = *timer > diff ? *timer - diff : 0;
         if (think > diff)
         {
@@ -583,17 +673,11 @@ struct npc_hillsbrad_field_war : CreatureAI
 
         if (Inside(me))
         {
-            Unit* target = SelectPlayer(victim);
+            Unit* target = role == Rogue ? SelectHealer(victim) : nullptr;
+            if (!target)
+                target = SelectPlayer(victim);
             if (!target && !victim)
                 target = SelectEnemy();
-            else if (!target && victim && role == Rogue && !victim->GetCharmerOrOwnerPlayerOrPlayerItself() &&
-                BaseEntry(victim->GetEntry()) != Entries[Priest][1 - side])
-            {
-                // The enemy healer can arrive after the front line.
-                if (Unit* priority = SelectEnemy())
-                    if (BaseEntry(priority->GetEntry()) == Entries[Priest][1 - side])
-                        target = priority;
-            }
 
             if (target && target != victim)
             {
@@ -896,13 +980,19 @@ public:
             return;
         }
         War.check = 1000;
-        for (auto it = War.lastHit.begin(); it != War.lastHit.end();)
+        auto prune = [](BattleTimes& times, uint32 window)
         {
-            if (it->second - War.remaining > 3000)
-                it = War.lastHit.erase(it);
-            else
-                ++it;
-        }
+            for (auto it = times.begin(); it != times.end();)
+            {
+                if (it->second - War.remaining > window)
+                    it = times.erase(it);
+                else
+                    ++it;
+            }
+        };
+        prune(War.lastHit, 3000);
+        prune(War.lastHeal, HealerWindow);
+        prune(War.lastStun, StunSpacing);
         Creature* a = map->GetCreature(War.armies[0].leader);
         Creature* h = map->GetCreature(War.armies[1].leader);
         if (!a || !h)
