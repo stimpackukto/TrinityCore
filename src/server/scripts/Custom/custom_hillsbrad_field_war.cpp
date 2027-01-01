@@ -1,6 +1,9 @@
 // Hillsbrad field war. All encounter state and world objects belong to map 0.
 #include "ScriptMgr.h"
 #include "Spell.h"
+#include "SpellMgr.h"
+#include "SpellScript.h"
+#include <list>
 #include "SpellInfo.h"
 #include "Chat.h"
 #include "Creature.h"
@@ -75,9 +78,18 @@ Role RoleOf(uint32 entry)
 
 enum Spells : uint32
 {
-    Charge = 100, Overpower = 7384, Stealth = 1784, CheapShot = 1833, SinisterStrike = 26862,
-    Shoot = 6660, Frostbolt = 27071, Fireball = 27070,
-    FlashHeal = 48071, Shield = 48066, WeakenedSoul = 6788, Smite = 25364
+    Charge = 100, Rend = 47465, MortalStrike = 47486, Hamstring = 1715,
+    Whirlwind = 1680, Execute = 47471, ShieldWall = 871, Overpower = 7384,
+    Stealth = 1784, CheapShot = 1833, Kick = 1766, KidneyShot = 408,
+    Blind = 2094, SinisterStrike = 26862, Evasion = 5277,
+    Shoot = 6660, SerpentSting = 49001, ArcaneShot = 49045, AimedShot = 49050,
+    ConcussiveShot = 5116, MultiShot = 49048, WingClip = 2974, Disengage = 781,
+    Frostbolt = 27071, Fireball = 27070, FireBlast = 42873, FrostNova = 42917,
+    Blizzard = 42940, Counterspell = 2139, Blink = 1953,
+    FlashHeal = 48071, GreaterHeal = 48063, Renew = 48068, Prayer = 48072,
+    Shield = 48066, WeakenedSoul = 6788, Smite = 25364, PsychicScream = 10890,
+    BattleShout = 47436, ThunderClap = 47502, Shockwave = 46968, Cleave = 47520,
+    IntimidatingShout = 5246, Enrage = 8599
 };
 
 enum class Request { None, Start, Stop };
@@ -243,6 +255,100 @@ void Announce(Map* map, std::string const& message)
                 ChatHandler(player->GetSession()).SendSysMessage(message);
 }
 
+bool InArmy(Army const& army, ObjectGuid guid)
+{
+    return guid == army.leader || std::find(army.troops.begin(), army.troops.end(), guid) != army.troops.end();
+}
+
+// Only use native area/chain spells with an enabled targeting hook.
+bool AreaReady(uint32 id)
+{
+    uint32 script = sObjectMgr->GetScriptId("spell_hillsbrad_field_area");
+    auto bounds = sObjectMgr->GetSpellScriptsBounds(id);
+    for (auto it = bounds.first; it != bounds.second; ++it)
+        if (script && it->second.first == script && it->second.second)
+            return true;
+    return false;
+}
+
+class spell_hillsbrad_field_area : public SpellScript
+{
+    PrepareSpellScript(spell_hillsbrad_field_area);
+
+    bool Load() override
+    {
+        Unit* caster = GetCaster();
+        return caster && caster->IsInWorld() && !caster->IsPlayer() && caster->GetMapId() == 0 && War.running &&
+            (InArmy(War.armies[0], caster->GetGUID()) || InArmy(War.armies[1], caster->GetGUID()));
+    }
+
+    void Filter(std::list<WorldObject*>& targets)
+    {
+        Unit* caster = GetCaster();
+        unsigned side = InArmy(War.armies[0], caster->GetGUID()) ? 0 : 1;
+        bool friendly = GetSpellInfo()->Id == BattleShout || GetSpellInfo()->Id == Prayer;
+        if (friendly)
+        {
+            // Field units do not belong to a player party.
+            targets.clear();
+            for (ObjectGuid guid : War.armies[side].troops)
+                if (Creature* member = caster->GetMap()->GetCreature(guid))
+                    if (member->IsAlive() && caster->GetDistance(member) <= 20.0f &&
+                        caster->IsValidAssistTarget(member))
+                        targets.push_back(member);
+            if (Creature* boss = caster->GetMap()->GetCreature(War.armies[side].leader))
+                if (!boss->HasUnitFlag(UNIT_FLAG_NON_ATTACKABLE) && caster->GetDistance(boss) <= 20.0f)
+                    targets.push_back(boss);
+        }
+        // Never add bystanders to a fight. The primary enemy player is
+        // the only player eligible for secondary hostile effects.
+        targets.remove_if([&](WorldObject* object)
+        {
+            Unit* unit = object ? object->ToUnit() : nullptr;
+            if (!War.running || !unit || !unit->IsAlive() || !Inside(unit) || !Inside(caster) ||
+                !caster->IsWithinLOSInMap(unit))
+                return true;
+            if (unit->IsPlayer())
+                return friendly || unit != caster->GetVictim() || !caster->IsValidAttackTarget(unit);
+            return !InArmy(War.armies[friendly ? side : 1 - side], unit->GetGUID()) ||
+                (!friendly && !caster->IsValidAttackTarget(unit));
+        });
+    }
+
+    bool Validate(SpellInfo const* info) override
+    {
+        // Disable this binding if the local DBC cannot be filtered.
+        bool matched = false;
+        for (auto& hook : OnObjectAreaTargetSelect)
+        {
+            if (!hook.GetAffectedEffectsMask(info))
+                return false;
+            matched = true;
+        }
+        return matched;
+    }
+
+    void Register() override
+    {
+        // Match this build's DBC selectors, including cone and secondary chain targets.
+        if (SpellInfo const* info = sSpellMgr->GetSpellInfo(m_scriptSpellId))
+            for (SpellEffectInfo const& effect : info->GetEffects())
+            {
+                if (!effect.IsEffect())
+                    continue;
+                for (auto const& target : { effect.TargetA, effect.TargetB })
+                {
+                    auto category = target.GetSelectionCategory();
+                    if (category == TARGET_SELECT_CATEGORY_AREA || category == TARGET_SELECT_CATEGORY_CONE ||
+                        category == TARGET_SELECT_CATEGORY_NEARBY ||
+                        (effect.ChainTargets > 1 && target.GetReferenceType() == TARGET_REFERENCE_TYPE_TARGET))
+                        OnObjectAreaTargetSelect += SpellObjectAreaTargetSelectFn(spell_hillsbrad_field_area::Filter,
+                            effect.EffectIndex, target.GetTarget());
+                }
+            }
+    }
+};
+
 struct npc_hillsbrad_field_war : CreatureAI
 {
     explicit npc_hillsbrad_field_war(Creature* c) : CreatureAI(c),
@@ -254,8 +360,10 @@ struct npc_hillsbrad_field_war : CreatureAI
     bool const leader;
     bool passed = false;
     bool priestAttackDue = false;
-    uint32 stunCooldown = 0;
-    uint32 think = 0, retry = 0, action = 0, special = 0, retreat = 0;
+    std::unordered_map<uint32, uint32> cooldowns;
+    uint32 think = urand(50, 450), retry = 0, action = 0, retreat = 0, lastSkill = 0;
+    Position snowCenter;
+    uint32 snowTimer = 0, snowTicks = 0, snowSpell = 0;
     ObjectGuid aggressor;
 
     void MoveInLineOfSight(Unit*) override { }
@@ -498,6 +606,7 @@ struct npc_hillsbrad_field_war : CreatureAI
     {
         Unit* ally = nullptr;
         bool urgent = false;
+        unsigned wounded = 0;
         float lowest = 100.0f;
         auto consider = [&](Unit* candidate, bool troop)
         {
@@ -511,10 +620,12 @@ struct npc_hillsbrad_field_war : CreatureAI
             // priority window. Only threatened players and HQs get support.
             if (!pressured && (!allowRoutine || !troop || health >= 85.0f || distance > 30.0f))
                 return;
-            if ((urgent && !pressured) || (urgent == pressured && health >= lowest))
-                return;
             if (!me->IsValidAssistTarget(candidate) || !me->CanSeeOrDetect(candidate) ||
                 !me->IsWithinLOSInMap(candidate))
+                return;
+            if (troop && health < 80 && distance <= 20)
+                ++wounded;
+            if ((urgent && !pressured) || (urgent == pressured && health >= lowest))
                 return;
             urgent = pressured;
             lowest = health;
@@ -535,12 +646,239 @@ struct npc_hillsbrad_field_war : CreatureAI
 
         if (!ally)
             return false;
-        bool protect = lowest < 50.0f && !special && !ally->HasAura(Shield) && !ally->HasAura(WeakenedSoul);
-        me->CastSpell(ally, protect ? Shield : FlashHeal, true);
-        if (protect)
-            special = 12000;
-        action = 3000;
+        if ((lowest < 50.0f || ally->getAttackers().size() >= 2) &&
+            !ally->HasAura(Shield) && !ally->HasAura(WeakenedSoul) && Use(ally, Shield, 12000))
+            return true;
+        if (lowest < 40.0f && Use(ally, GreaterHeal, 8000))
+            return true;
+        if (wounded >= 3 && lowest >= 50 && !ally->IsPlayer() && me->GetDistance(ally) <= 20 &&
+            Area(me, Prayer, 12000))
+            return true;
+        if (urgent && ally->GetGUID() != army.leader && lowest >= 60 && !ally->HasAura(Renew) && Use(ally, Renew, 6000))
+            return true;
+        return Use(ally, FlashHeal, 1800);
+    }
+
+    bool Ready(uint32 spell) const
+    {
+        auto it = cooldowns.find(spell);
+        return !action && (it == cooldowns.end() || !it->second);
+    }
+
+    void Recover(uint32 spell, uint32 cooldown)
+    {
+        lastSkill = spell;
+        cooldowns[spell] = cooldown;
+        action = 1500 + urand(0, 400);
+    }
+
+    bool Use(Unit* target, uint32 spell, uint32 cooldown)
+    {
+        if (!Ready(spell))
+            return false;
+        // Keep the cast bar and interrupt window for bolts and heals.
+        bool castTime = spell == Fireball || spell == Frostbolt || spell == Smite ||
+            spell == GreaterHeal || spell == FlashHeal || spell == Prayer;
+        if (castTime && !me->IsStopped())
+        {
+            me->GetMotionMaster()->Clear();
+            me->StopMoving();
+            retry = 0;
+        }
+        TriggerCastFlags flags = castTime ? TriggerCastFlags(TRIGGERED_FULL_MASK &
+            ~(TRIGGERED_CAST_DIRECTLY | TRIGGERED_IGNORE_CAST_IN_PROGRESS | TRIGGERED_IGNORE_CASTER_AURAS))
+            : TRIGGERED_FULL_MASK;
+        if (me->CastSpell(target, spell, flags) != SPELL_CAST_OK)
+        {
+            cooldowns[spell] = 1000;
+            return false;
+        }
+        Recover(spell, cooldown);
         return true;
+    }
+
+    bool Area(Unit* target, uint32 spell, uint32 cooldown)
+    {
+        return Ready(spell) && AreaReady(spell) && Use(target, spell, cooldown);
+    }
+
+    // Count only the selected enemy and nearby hostile field troops.
+    unsigned Cluster(Unit* victim, float radius, float range)
+    {
+        unsigned count = 1;
+        for (ObjectGuid guid : War.armies[1 - side].troops)
+        {
+            Creature* c = me->GetMap()->GetCreature(guid);
+            if (c && c != victim && c->GetDistance(victim) <= radius && CanEngage(c, range))
+                ++count;
+        }
+        return count;
+    }
+
+    bool Casting(Unit* target) const
+    {
+        return target->IsNonMeleeSpellCast(false);
+    }
+
+    void WarriorSkills(Unit* target, float distance)
+    {
+        if (me->GetHealthPct() <= 30 && Use(me, ShieldWall, 60000))
+            return;
+        if (distance >= 8 && distance <= 22 && Use(target, Charge, 15000))
+            return;
+        if (!me->IsWithinMeleeRange(target))
+            return;
+        if (target->GetHealthPct() <= 20 && Use(target, Execute, 6000))
+            return;
+        if (target->isMoving() && !target->HasAura(Hamstring) && Use(target, Hamstring, 10000))
+            return;
+        if (Ready(Whirlwind) && Cluster(target, 8, 8) >= 3 && AreaReady(44949) && Area(me, Whirlwind, 10000))
+            return;
+        if (!target->HasAura(Rend) && (!Ready(MortalStrike) || urand(0, 1)) && Use(target, Rend, 13000))
+            return;
+        if (Use(target, MortalStrike, 7000))
+            return;
+        if (!target->HasAura(Rend) && Use(target, Rend, 13000))
+            return;
+        Use(target, Overpower, 5500);
+    }
+
+    void RogueSkills(Unit* target)
+    {
+        bool healer = IsHealer(target);
+        bool melee = me->IsWithinMeleeRange(target);
+        if (melee && Casting(target) && Use(target, Kick, 10000))
+            return;
+        if (melee && healer && !StunBlocked(target) &&
+            (Use(target, CheapShot, RogueStunCooldown) || Use(target, KidneyShot, 20000)))
+        {
+            War.lastStun[target->GetGUID()] = War.remaining;
+            me->RemoveAurasDueToSpell(Stealth);
+            return;
+        }
+        if (me->GetHealthPct() <= 30 && Use(me, Evasion, 45000))
+            return;
+        if (healer && Ready(Blind))
+            for (Unit* guard : me->getAttackers())
+                if (guard != target && Enemy(guard) && CanEngage(guard, 9.0f) &&
+                    !StunBlocked(guard) && !guard->HasAura(Blind) && Use(guard, Blind, 30000))
+                    return;
+        if (melee)
+        {
+            me->RemoveAurasDueToSpell(Stealth);
+            if (!healer)
+                Use(target, SinisterStrike, 4000);
+        }
+    }
+
+    void CommanderSkills(Unit* target)
+    {
+        if (me->GetHealthPct() <= 30 && !me->HasAura(Enrage) && Use(me, Enrage, 45000))
+            return;
+        if (!me->HasAura(BattleShout) && Area(me, BattleShout, 60000))
+            return;
+        unsigned count = Cluster(target, 8, 8);
+        if (count >= 3 && Area(target, IntimidatingShout, 30000))
+            return;
+        if (count >= 2 && Area(me, ThunderClap, 10000))
+            return;
+        if (!StunBlocked(target) && Area(target, Shockwave, 18000))
+            return;
+        Area(target, Cleave, 5000);
+    }
+
+    // Use the NPC movement system instead of player-only jump and blink spells.
+    bool Escape(Unit* victim, uint32 skill)
+    {
+        if (!Ready(skill) || me->IsRooted())
+            return false;
+        Position back = me->GetPosition();
+        me->MovePositionToFirstCollision(back, 11.0f, me->GetRelativeAngle(victim) + 3.141593f);
+        if (back.GetExactDist2d(X, Y) > Radius || back.GetExactDist2d(me) < 3.0f ||
+            std::abs(back.GetPositionZ() - me->GetPositionZ()) > 5.0f ||
+            back.GetExactDist2d(victim) <= me->GetExactDist2d(victim))
+            return false;
+        me->GetMotionMaster()->Clear();
+        me->StopMoving();
+        if (skill == Blink)
+            me->NearTeleportTo(back);
+        else
+        {
+            me->GetMotionMaster()->MovePoint(4, back);
+            retreat = 1500;
+        }
+        Recover(skill, skill == Blink ? 15000 : 10000);
+        return true;
+    }
+
+    void HunterSkills(Unit* victim, float distance)
+    {
+        if (distance < 7)
+        {
+            if (me->IsWithinMeleeRange(victim) && !victim->HasAura(WingClip) && Use(victim, WingClip, 10000))
+                return;
+            if (Escape(victim, Disengage))
+                return;
+            DoMeleeAttackIfReady();
+            return;
+        }
+        if (IsHealer(victim) && Use(victim, AimedShot, 10000))
+            return;
+        if ((distance < 13 || victim->isMoving()) && !victim->HasAura(ConcussiveShot) &&
+            Use(victim, ConcussiveShot, 12000))
+            return;
+        if (Ready(MultiShot) && Cluster(victim, 8, 26) >= 3 && Area(victim, MultiShot, 10000))
+            return;
+        if (!victim->HasAura(SerpentSting) && Use(victim, SerpentSting, 15000))
+            return;
+        if (Use(victim, ArcaneShot, 6000) || Use(victim, AimedShot, 10000))
+            return;
+        Use(victim, Shoot, 2100);
+    }
+
+    // Cast the damage pulse, never an unfiltered persistent ground aura.
+    bool StartBlizzard(Unit* target)
+    {
+        SpellInfo const* blizzard = sSpellMgr->GetSpellInfo(Blizzard);
+        if (!blizzard)
+            return false;
+        for (SpellEffectInfo const& effect : blizzard->GetEffects())
+        {
+            if (!effect.TriggerSpell || !AreaReady(effect.TriggerSpell))
+                continue;
+            SpellInfo const* pulse = sSpellMgr->GetSpellInfo(effect.TriggerSpell);
+            if (!pulse || !pulse->HasEffect(SPELL_EFFECT_SCHOOL_DAMAGE) || !pulse->IsTargetingArea())
+                continue;
+            snowCenter = target->GetPosition();
+            if (me->CastSpell(snowCenter, effect.TriggerSpell, true) != SPELL_CAST_OK)
+                continue;
+            snowSpell = effect.TriggerSpell;
+            snowTicks = 2;
+            snowTimer = 1000;
+            Recover(Blizzard, 14000);
+            action = 3000;
+            return true;
+        }
+        return false;
+    }
+
+    void MageSkills(Unit* victim, float distance)
+    {
+        if (Casting(victim) && Use(victim, Counterspell, 20000))
+            return;
+        if (distance < 7 && (Area(me, FrostNova, 18000) || Escape(victim, Blink)))
+            return;
+        if (Ready(Blizzard) && Cluster(victim, 8, 26) >= 3 && StartBlizzard(victim))
+            return;
+        if ((distance < 10 || victim->GetHealthPct() < 25 || victim->isMoving()) &&
+            Use(victim, FireBlast, 8000))
+            return;
+        if (lastSkill != Frostbolt && !victim->HasAura(Frostbolt) && Use(victim, Frostbolt, 3500))
+            return;
+        if (lastSkill != Fireball && Use(victim, Fireball, 3500))
+            return;
+        if (!Use(victim, FireBlast, 8000))
+            Use(victim, Frostbolt, 3500);
     }
 
     void Fight(Unit* victim)
@@ -548,58 +886,20 @@ struct npc_hillsbrad_field_war : CreatureAI
         float distance = me->GetDistance(victim);
         if (!Ranged())
         {
-            if (role == Warrior && !special && distance >= 8.0f && distance <= 22.0f)
+            if (!action)
             {
-                me->CastSpell(victim, Charge, true);
-                special = 15000;
-                return;
-            }
-            if (role == Rogue && IsHealer(victim))
-            {
-                if (!me->IsWithinMeleeRange(victim))
-                    return;
-                if (!stunCooldown && !StunBlocked(victim))
-                {
-                    me->SetFacingToObject(victim);
-                    if (me->CastSpell(victim, CheapShot, true) == SPELL_CAST_OK)
-                    {
-                        War.lastStun[victim->GetGUID()] = War.remaining;
-                        stunCooldown = RogueStunCooldown;
-                        me->RemoveAurasDueToSpell(Stealth);
-                        return;
-                    }
-                    stunCooldown = 1000;
-                }
-                // Save special attacks for non-healers.
-                me->RemoveAurasDueToSpell(Stealth);
-                DoMeleeAttackIfReady();
-                return;
-            }
-            if (!leader && !action && me->IsWithinMeleeRange(victim))
-            {
-                if (role == Rogue)
-                    me->RemoveAurasDueToSpell(Stealth);
-                me->CastSpell(victim, role == Warrior ? Overpower : SinisterStrike, true);
-                action = role == Warrior ? 6000 : 4000;
+                me->SetFacingToObject(victim);
+                if (role == Warrior)
+                    WarriorSkills(victim, distance);
+                else if (role == Rogue)
+                    RogueSkills(victim);
+                else
+                    CommanderSkills(victim);
             }
             DoMeleeAttackIfReady();
             return;
         }
 
-        if (role == Hunter && distance < 7.0f && !special)
-        {
-            Position back = me->GetPosition();
-            me->MovePositionToFirstCollision(back, 10.0f, me->GetRelativeAngle(victim) + 3.141593f);
-            special = 5000;
-            if (back.GetExactDist2d(X, Y) <= Radius && back.GetExactDist2d(me) > 3.0f &&
-                std::abs(back.GetPositionZ() - me->GetPositionZ()) < 5.0f)
-            {
-                me->GetMotionMaster()->Clear();
-                me->GetMotionMaster()->MovePoint(4, back);
-                retreat = 1500;
-                return;
-            }
-        }
         if (retreat)
             return;
         if (distance > 26.0f)
@@ -618,41 +918,36 @@ struct npc_hillsbrad_field_war : CreatureAI
         }
         if (action)
             return;
-
         me->SetFacingToObject(victim);
-        if (role == Mage && !special)
-        {
-            std::vector<Creature*> nearby;
-            for (ObjectGuid guid : War.armies[1 - side].troops)
-            {
-                Creature* c = me->GetMap()->GetCreature(guid);
-                if (c && c != victim && c->GetDistance(victim) <= 8.0f && CanEngage(c, 26.0f))
-                    nearby.push_back(c);
-                if (nearby.size() == 2)
-                    break;
-            }
-            if (nearby.size() == 2)
-            {
-                for (Creature* c : nearby)
-                    me->CastSpell(c, Fireball, true);
-                me->CastSpell(victim, Fireball, true);
-                special = 10000;
-                action = 3000;
-                return;
-            }
-        }
-        me->CastSpell(victim, role == Hunter ? Shoot : role == Mage ? Frostbolt : Smite, true);
-        if (role == Priest)
+        if (role == Hunter)
+            HunterSkills(victim, distance);
+        else if (role == Mage)
+            MageSkills(victim, distance);
+        else if ((distance <= 8 && Cluster(victim, 8, 8) >= 2 && Area(me, PsychicScream, 28000)) ||
+            Use(victim, Smite, 3000))
             priestAttackDue = false;
-        action = role == Hunter ? 2000 : 3000;
     }
 
     void UpdateAI(uint32 diff) override
     {
         if (me->GetMapId() != 0 || !War.running || !me->IsAlive())
             return;
-        for (uint32* timer : { &retry, &action, &special, &retreat, &stunCooldown })
+        for (auto& skill : cooldowns)
+            skill.second = skill.second > diff ? skill.second - diff : 0;
+        for (uint32* timer : { &retry, &action, &retreat, &snowTimer })
             *timer = *timer > diff ? *timer - diff : 0;
+        if (snowTicks && !snowTimer)
+        {
+            if (Inside(me) && AreaReady(snowSpell) && me->GetExactDist2d(snowCenter) <= 32.0f &&
+                !me->HasUnitState(UNIT_STATE_STUNNED | UNIT_STATE_CONFUSED | UNIT_STATE_FLEEING))
+            {
+                me->CastSpell(snowCenter, snowSpell, true);
+                --snowTicks;
+                snowTimer = 1000;
+            }
+            else
+                snowTicks = 0;
+        }
         if (think > diff)
         {
             think -= diff;
@@ -718,11 +1013,8 @@ struct npc_hillsbrad_field_war : CreatureAI
             return;
         }
 
-        if (role == Rogue && !special && !me->HasAura(Stealth))
-        {
-            me->CastSpell(me, Stealth, true);
-            special = 20000;
-        }
+        if (role == Rogue && !me->HasAura(Stealth))
+            Use(me, Stealth, 20000);
         if (!passed && me->GetExactDist(War.waypoint) <= 5.0f)
         {
             passed = true;
@@ -1080,6 +1372,7 @@ void AddSC_custom_hillsbrad_field_war()
 {
     using namespace HillsbradWar;
     RegisterCreatureAI(npc_hillsbrad_field_war);
+    RegisterSpellScript(spell_hillsbrad_field_area);
     new hillsbrad_war_world();
     new hillsbrad_war_commands();
 }
