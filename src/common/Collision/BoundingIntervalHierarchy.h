@@ -174,9 +174,9 @@ class TC_COMMON_API BIH
                 while (true)
                 {
                     uint32 tn = tree[node];
-                    uint32 axis = (tn & (3 << 30)) >> 30;
-                    bool BVH2 = (tn & (1 << 29)) != 0;
-                    int offset = tn & ~(7 << 29);
+                    uint32 axis = (tn & (3u << 30)) >> 30;
+                    bool BVH2 = (tn & (1u << 29)) != 0;
+                    int offset = tn & ~(7u << 29);
                     if (!BVH2)
                     {
                         if (axis < 3)
@@ -268,9 +268,9 @@ class TC_COMMON_API BIH
                 while (true)
                 {
                     uint32 tn = tree[node];
-                    uint32 axis = (tn & (3 << 30)) >> 30;
-                    bool BVH2 = (tn & (1 << 29)) != 0;
-                    int offset = tn & ~(7 << 29);
+                    uint32 axis = (tn & (3u << 30)) >> 30;
+                    bool BVH2 = (tn & (1u << 29)) != 0;
+                    int offset = tn & ~(7u << 29);
                     if (!BVH2)
                     {
                         if (axis < 3)
@@ -388,7 +388,7 @@ class TC_COMMON_API BIH
         void createNode(std::vector<uint32> &tempTree, int nodeIndex, uint32 left, uint32 right) const
         {
             // write leaf node
-            tempTree[nodeIndex + 0] = (3 << 30) | left;
+            tempTree[nodeIndex + 0] = (3u << 30) | left;
             tempTree[nodeIndex + 1] = right - left + 1;
         }
 
