@@ -112,7 +112,8 @@ enum BossSpells
 enum SummonActions
 {
     ACTION_SHADOW_STRIKE    = 0,
-    ACTION_SCARAB_SUBMERGE  = 1
+    ACTION_SCARAB_SUBMERGE  = 1,
+    ACTION_SPIKE_HIT_ICE    = 2
 };
 
 const Position SphereSpawn[6] =
@@ -176,6 +177,9 @@ struct boss_anubarak_trial : public BossAI
     void Reset() override
     {
         _Reset();
+        me->RemoveAurasDueToSpell(SPELL_SUBMERGE_ANUBARAK);
+        SetCombatMovement(true);
+        me->SetReactState(REACT_AGGRESSIVE);
         events.SetPhase(PHASE_MELEE);
         events.ScheduleEvent(EVENT_FREEZE_SLASH, 15s, 0, PHASE_MELEE);
         events.ScheduleEvent(EVENT_PENETRATING_COLD, 20s, PHASE_MELEE);
@@ -330,6 +334,13 @@ struct boss_anubarak_trial : public BossAI
                 case EVENT_SUBMERGE:
                     if (!_reachedPhase3 && !me->HasAura(SPELL_BERSERK))
                     {
+                        // Keep threat and encounter checks active, but only the spike chases underground.
+                        me->SetReactState(REACT_PASSIVE);
+                        SetCombatMovement(false);
+                        me->AttackStop();
+                        me->GetMotionMaster()->Clear();
+                        me->GetMotionMaster()->MoveIdle();
+                        me->StopMoving();
                         DoCast(me, SPELL_SUBMERGE_ANUBARAK);
                         DoCast(me, SPELL_CLEAR_ALL_DEBUFFS);
                         me->SetUnitFlag(UNIT_FLAG_NON_ATTACKABLE | UNIT_FLAG_UNINTERACTIBLE);
@@ -365,11 +376,16 @@ struct boss_anubarak_trial : public BossAI
                     break;
                 }
                 case EVENT_EMERGE:
-                    DoCast(SPELL_SPIKE_TELE);
+                    // Emerge in place if the spike is already gone.
+                    if (summons.HasEntry(NPC_SPIKE))
+                        DoCast(SPELL_SPIKE_TELE);
                     summons.DespawnEntry(NPC_SPIKE);
                     me->RemoveAurasDueToSpell(SPELL_SUBMERGE_ANUBARAK);
                     me->RemoveUnitFlag(UNIT_FLAG_NON_ATTACKABLE | UNIT_FLAG_UNINTERACTIBLE);
                     DoCast(me, SPELL_EMERGE_ANUBARAK);
+                    SetCombatMovement(true);
+                    me->SetReactState(REACT_AGGRESSIVE);
+                    // UpdateVictim will resume pursuit from the existing threat list.
                     Talk(EMOTE_EMERGE);
                     events.SetPhase(PHASE_MELEE);
                     events.ScheduleEvent(EVENT_FREEZE_SLASH, 15s, 0, PHASE_MELEE);
@@ -659,6 +675,7 @@ struct npc_anubarak_spike : public ScriptedAI
     void Reset() override
     {
         Initialize();
+        SetCombatMovement(true);
         // make sure the spike has everyone on threat list
         DoZoneInCombat();
     }
@@ -728,47 +745,41 @@ struct npc_anubarak_spike : public ScriptedAI
 
     void MoveInLineOfSight(Unit* pWho) override
     {
-        if (!pWho)
+        if (!pWho || pWho->GetEntry() != NPC_FROST_SPHERE || _phase == PHASE_NO_MOVEMENT)
             return;
 
-        if (pWho->GetEntry() != NPC_FROST_SPHERE)
-            return;
-
-        if (_phase == PHASE_NO_MOVEMENT)
-            return;
-
-        if (me->IsWithinDist(pWho, 7.0f))
+        // Airborne spheres share the same entry with patches of permafrost.
+        if (pWho->HasAura(SPELL_PERMAFROST_MODEL) && me->IsWithinDist(pWho, 7.0f))
         {
-            switch (_phase)
-            {
-                case PHASE_IMPALE_NORMAL:
-                    me->RemoveAurasDueToSpell(SPELL_SPIKE_SPEED1);
-                    break;
-                case PHASE_IMPALE_MIDDLE:
-                    me->RemoveAurasDueToSpell(SPELL_SPIKE_SPEED2);
-                    break;
-                case PHASE_IMPALE_FAST:
-                    me->RemoveAurasDueToSpell(SPELL_SPIKE_SPEED3);
-                    break;
-                default:
-                    break;
-            }
-
-            me->CastSpell(me, SPELL_SPIKE_FAIL, true);
-
-            pWho->ToCreature()->DespawnOrUnsummon(3s);
-
-            // After the spikes hit the icy surface they can't move for about ~5 seconds
-            _phase = PHASE_NO_MOVEMENT;
-            _phaseSwitchTimer = 5*IN_MILLISECONDS;
-            SetCombatMovement(false);
-            me->GetMotionMaster()->MoveIdle();
-            me->GetMotionMaster()->Clear();
+            if (Creature* patch = pWho->ToCreature())
+                patch->DespawnOrUnsummon(3s);
+            DoAction(ACTION_SPIKE_HIT_ICE);
         }
+    }
+
+    void DoAction(int32 action) override
+    {
+        if (action != ACTION_SPIKE_HIT_ICE || _phase == PHASE_NO_MOVEMENT)
+            return;
+
+        _phase = PHASE_NO_MOVEMENT;
+        _phaseSwitchTimer = 5 * IN_MILLISECONDS;
+        SetCombatMovement(false);
+        me->GetMotionMaster()->Clear();
+        me->GetMotionMaster()->MoveIdle();
+        me->StopMoving();
+        me->RemoveAurasDueToSpell(SPELL_SPIKE_SPEED1);
+        me->RemoveAurasDueToSpell(SPELL_SPIKE_SPEED2);
+        me->RemoveAurasDueToSpell(SPELL_SPIKE_SPEED3);
+        me->RemoveAurasDueToSpell(SPELL_SPIKE_TRAIL);
+        me->CastSpell(me, SPELL_SPIKE_FAIL, true);
     }
 
     void StartChase(Unit* who)
     {
+        // AttackStart must restart chase even when the same player is chosen.
+        me->AttackStop();
+        SetCombatMovement(true);
         DoCast(who, SPELL_MARK);
         me->SetSpeedRate(MOVE_RUN, 0.5f);
         // make sure the Spine will really follow the one he should
@@ -813,10 +824,9 @@ class spell_pursuing_spikes : public AuraScript
             if (Creature* permafrostCasterCreature = permafrostCaster->ToCreature())
                 permafrostCasterCreature->DespawnOrUnsummon(3s);
 
-            GetTarget()->CastSpell(nullptr, SPELL_SPIKE_FAIL);
-            GetTarget()->RemoveAllAuras();
-            if (Creature* targetCreature = GetTarget()->ToCreature())
-                targetCreature->DisappearAndDie();
+            if (Creature* spike = GetTarget()->ToCreature())
+                if (spike->GetEntry() == NPC_SPIKE && spike->IsAIEnabled())
+                    spike->AI()->DoAction(ACTION_SPIKE_HIT_ICE);
         }
     }
 
