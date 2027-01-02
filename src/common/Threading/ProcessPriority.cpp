@@ -67,7 +67,7 @@ void SetProcessPriority(std::string const& logChannel, uint32 affinity, bool hig
         CPU_ZERO(&mask);
 
         for (unsigned int i = 0; i < sizeof(affinity) * 8; ++i)
-            if (affinity & (1 << i))
+            if (affinity & (1u << i))
                 CPU_SET(i, &mask);
 
         if (sched_setaffinity(0, sizeof(mask), &mask))
