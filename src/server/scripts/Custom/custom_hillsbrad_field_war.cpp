@@ -18,6 +18,7 @@
 #include "Random.h"
 #include "World.h"
 #include <unordered_map>
+#include <unordered_set>
 #include "CreatureAI.h"
 #include "Log.h"
 #include "Map.h"
@@ -40,7 +41,7 @@ namespace HillsbradWar
 using namespace Trinity::ChatCommands;
 
 constexpr float X = -335.073120f, Y = -697.704712f, Z = 57.168789f;
-constexpr float Radius = 100.0f, BaseOffset = 80.0f, TowerBypass = 22.0f;
+constexpr float Radius = 200.0f, BaseOffset = 160.0f, TowerBypass = 22.0f;
 constexpr float CommanderRadius = 15.0f;
 constexpr uint32 Duration = 1200000, Wave = 30000;
 enum Role : unsigned { Warrior, Rogue, Hunter, Mage, Priest, Commander, RoleCount };
@@ -50,15 +51,18 @@ constexpr uint32 Entries[RoleCount][2] = {
 };
 // Front row first. Each slot retains its role when a reinforcement arrives.
 constexpr Role Formation[] = {
-    Warrior, Warrior, Warrior, Warrior, Rogue, Hunter, Hunter, Rogue, Mage, Priest, Priest, Mage
+    Warrior, Warrior, Warrior, Warrior, Rogue, Hunter, Hunter, Rogue, Mage, Priest, Priest, Mage,
+    Warrior, Warrior, Warrior, Warrior, Warrior, Warrior, Warrior, Warrior, Warrior, Warrior,
+    Rogue, Rogue, Rogue, Rogue, Hunter, Hunter, Hunter, Hunter,
+    Mage, Mage, Mage, Mage, Priest, Priest, Priest, Priest
 };
-constexpr unsigned Limit = sizeof(Formation) / sizeof(Formation[0]), Reinforcements = 3;
-static_assert(BaseOffset < Radius && TowerBypass < Radius && Limit == 12);
+constexpr unsigned Limit = sizeof(Formation) / sizeof(Formation[0]), Reinforcements = 8;
+static_assert(BaseOffset < Radius && TowerBypass < Radius && Limit == 38);
 
 // The client caches creature names by entry. Each formation slot owns a
 // male/female pair, with the Alliance block followed by the Horde block.
 constexpr uint32 FirstRecruit = 917700;
-constexpr unsigned SlotsPerSide = Limit * 2;
+constexpr unsigned SlotsPerSide = 12 * 2;
 bool IsRecruit(uint32 entry)
 {
     return entry >= FirstRecruit && entry < FirstRecruit + 2 * SlotsPerSide;
@@ -210,8 +214,39 @@ struct Appearance
     uint32 race = 0, sex = 0, display = 0;
 };
 
+// All deadlines use the encounter's decreasing remaining time.
+struct Siege
+{
+    bool open = false;
+    uint32 since = 0;
+    void Sample(bool pressure, uint32 remaining)
+    {
+        if (pressure == open)
+            since = 0;
+        else if (!since)
+            since = remaining;
+        else if (since - remaining >= (open ? 15000u : 10000u))
+        {
+            open = pressure;
+            since = 0;
+        }
+    }
+};
+
+constexpr unsigned Officers = 4, Defenders = Officers + 8;
+struct Post
+{
+    ObjectGuid guid;
+    uint32 killedAt = 0;
+};
+
 struct Army
 {
+    Post posts[Defenders];
+    Siege siege;
+    unsigned officers = Officers, guards = 8, attackers = 0, phase = 0;
+    ObjectGuid threat;
+    uint32 threatAt = 0;
     ObjectGuid slots[Limit];
     Appearance looks[Limit];
     ObjectGuid leader;
@@ -527,17 +562,23 @@ struct npc_hillsbrad_field_war : CreatureAI
         return player && player->GetTeamId() != side && !player->IsGameMaster() && Inside(player);
     }
 
-    bool Besieged() const
+    // 0 = mobile troop, 1 = lieutenant, 2 = bodyguard or reserve.
+    unsigned post = 0;
+    void SetData(uint32 type, uint32 value) override
     {
-        // Only living members of the opposing formation can open this HQ.
-        // Use center distance so different model sizes do not change the radius.
-        for (ObjectGuid guid : War.armies[1 - side].troops)
-            if (Creature* troop = me->GetMap()->GetCreature(guid))
-                if (troop->IsInWorld() && troop->IsAlive() && Inside(troop) &&
-                    !troop->GetCharmerOrOwnerPlayerOrPlayerItself() &&
-                    me->GetExactDist(*troop) <= CommanderRadius)
-                    return true;
-        return false;
+        if (type == 1)
+            post = value;
+    }
+
+    bool Besieged() const { return War.armies[side].siege.open; }
+
+    void ReturnToPost()
+    {
+        if (!retry && me->GetExactDist2d(me->GetHomePosition()) > 2.0f)
+        {
+            me->GetMotionMaster()->MovePoint(4, me->GetHomePosition());
+            retry = 4000;
+        }
     }
 
     void HoldHQ()
@@ -553,17 +594,14 @@ struct npc_hillsbrad_field_war : CreatureAI
     bool UpdateCommander()
     {
         if (Besieged())
-        {
-            me->RemoveUnitFlag(UNIT_FLAG_NON_ATTACKABLE);
             return true;
-        }
 
+        aggressor.Clear();
         if (!me->HasUnitFlag(UNIT_FLAG_NON_ATTACKABLE) || me->IsInCombat() || me->GetVictim())
         {
             me->SetUnitFlag(UNIT_FLAG_NON_ATTACKABLE);
             // Break combat without an evade/reset or any health adjustment.
             me->CombatStop(true);
-            aggressor.Clear();
             War.lastHit.erase(me->GetGUID());
             retry = 0;
         }
@@ -575,7 +613,7 @@ struct npc_hillsbrad_field_war : CreatureAI
 
     void DamageTaken(Unit* attacker, uint32& damage, DamageEffectType, SpellInfo const*) override
     {
-        // Recheck at impact for projectiles and periodic damage between AI ticks.
+        // Reject delayed damage after the siege grace period expires.
         if (me->GetMapId() != 0 || !War.running || !Inside(me) || !Enemy(attacker) ||
             (leader && (me->HasUnitFlag(UNIT_FLAG_NON_ATTACKABLE) || !Besieged())))
         {
@@ -585,14 +623,35 @@ struct npc_hillsbrad_field_war : CreatureAI
         if (damage)
             War.wounded[me->GetGUID()] = War.lastHit[me->GetGUID()] = War.remaining;
         if (attacker->GetCharmerOrOwnerPlayerOrPlayerItself())
+        {
             aggressor = attacker->GetGUID();
+            if (leader)
+            {
+                War.armies[side].threat = aggressor;
+                War.armies[side].threatAt = War.remaining;
+            }
+        }
     }
 
     void DamageDealt(Unit* victim, uint32& damage, DamageEffectType) override
     {
+        if (damage && victim && War.running && me->GetMapId() == 0 && Inside(me) && Inside(victim))
+        {
+            unsigned percent = post == 1 ? 260 : post == 2 ? 195 : leader ? 150 : 130;
+            if (!post && !leader && War.armies[side].officers &&
+                me->GetExactDist2d(War.armies[side].base) <= 65.0f)
+                percent += 10;
+            damage = uint32(uint64(damage) * percent / 100);
+        }
         if (damage && victim && victim->IsPlayer() && me->GetMapId() == 0 &&
             War.running && Inside(me) && Enemy(victim))
             War.wounded[victim->GetGUID()] = War.lastHit[victim->GetGUID()] = War.remaining;
+    }
+
+    void HealDone(Unit* target, uint32& amount) override
+    {
+        if (role == Priest && target && me->GetMapId() == 0 && War.running && Inside(me) && Inside(target))
+            amount += amount / 2;
     }
 
     void HealReceived(Unit* healer, uint32& amount) override
@@ -610,6 +669,7 @@ struct npc_hillsbrad_field_war : CreatureAI
         // IsAlive() remains true during Feign Death. Use the core's
         // fake-death-aware check for both acquisition and ongoing attacks.
         return target && target->IsInWorld() && target->isTargetableForAttack() && Inside(target) &&
+            (!post || target->GetExactDist2d(me->GetHomePosition()) <= (post == 1 ? 28.0f : 22.0f)) &&
             me->GetDistance(target) <= range && me->IsValidAttackTarget(target) &&
             me->CanSeeOrDetect(target) && me->IsWithinLOSInMap(target);
     }
@@ -912,8 +972,6 @@ struct npc_hillsbrad_field_war : CreatureAI
 
     void CommanderSkills(Unit* target)
     {
-        if (me->GetHealthPct() <= 30 && !me->HasAura(Enrage) && Use(me, Enrage, 45000))
-            return;
         if (!me->HasAura(BattleShout) && Area(me, BattleShout, 60000))
             return;
         unsigned count = Cluster(target, 8, 8);
@@ -1092,7 +1150,14 @@ struct npc_hillsbrad_field_war : CreatureAI
             think -= diff;
             return;
         }
-        think = 500;
+        think = urand(450, 550);
+        if (post && me->GetExactDist2d(me->GetHomePosition()) > (post == 1 ? 31.0f : 25.0f))
+        {
+            if (me->IsInCombat())
+                EnterEvadeMode(EVADE_REASON_NO_HOSTILES);
+            ReturnToPost();
+            return;
+        }
         if (leader && !UpdateCommander())
             return;
         if (me->HasUnitState(UNIT_STATE_STUNNED | UNIT_STATE_CONFUSED | UNIT_STATE_FLEEING | UNIT_STATE_CASTING))
@@ -1108,6 +1173,11 @@ struct npc_hillsbrad_field_war : CreatureAI
         if (Inside(me))
         {
             Unit* target = role == Rogue ? SelectHealer(victim) : nullptr;
+            Army const& own = War.armies[side];
+            if (post == 2 && own.threatAt && own.threatAt - War.remaining <= 5000)
+                if (Unit* threat = ObjectAccessor::GetUnit(*me, own.threat))
+                    if (Enemy(threat) && CanEngage(threat, 28.0f))
+                        target = threat;
             if (!target)
                 target = SelectPlayer(victim);
             if (!target && !victim)
@@ -1152,6 +1222,11 @@ struct npc_hillsbrad_field_war : CreatureAI
             return;
         }
 
+        if (post)
+        {
+            ReturnToPost();
+            return;
+        }
         if (role == Rogue && !me->HasAura(Stealth))
             Use(me, Stealth, 20000);
         if (!passed && me->GetExactDist(War.waypoint) <= 5.0f)
@@ -1175,11 +1250,13 @@ Appearance PickLook(Army const& army, unsigned side, unsigned slot)
         ITEM_SUBCLASS_ARMOR_PLATE, ITEM_SUBCLASS_ARMOR_LEATHER, ITEM_SUBCLASS_ARMOR_MAIL,
         ITEM_SUBCLASS_ARMOR_CLOTH, ITEM_SUBCLASS_ARMOR_CLOTH
     };
+    std::unordered_set<uint32> used;
     unsigned population[RaceLimit] = {};
     unsigned sexes[2] = {};
     for (unsigned i = 0; i < Limit; ++i)
         if (!army.slots[i].IsEmpty() && army.looks[i].display)
         {
+            used.insert(army.looks[i].display);
             ++population[army.looks[i].race];
             if (Formation[i] == role)
                 ++sexes[army.looks[i].sex];
@@ -1205,12 +1282,8 @@ Appearance PickLook(Army const& army, unsigned side, unsigned slot)
                     score += 50;
                 if (score > best)
                     continue;
-                for (unsigned i = 0; i < Limit; ++i)
-                    if (!army.slots[i].IsEmpty() && army.looks[i].display == outfit.display)
-                    {
-                        score += 100;
-                        break;
-                    }
+                if (used.count(outfit.display))
+                    score += 100;
                 if (score < best)
                 {
                     best = score;
@@ -1226,7 +1299,7 @@ Appearance PickLook(Army const& army, unsigned side, unsigned slot)
     return {};
 }
 
-Creature* Spawn(Map* map, uint32 entry, Position const& pos, Appearance look = {})
+Creature* Spawn(Map* map, uint32 entry, Position const& pos, Appearance look = {}, unsigned post = 0)
 {
     TempSummon* unit = map->SummonCreature(entry, pos);
     if (!unit)
@@ -1257,6 +1330,16 @@ Creature* Spawn(Map* map, uint32 entry, Position const& pos, Appearance look = {
         unit->SetVirtualItem(1, role == Rogue ? 2092 : 2362);
     if (role == Hunter)
         unit->SetVirtualItem(2, 2504);
+    unsigned multiplier = post == 1 ? 10 : post == 2 ? 6 : role == Commander ? 5 : 2;
+    unit->HandleStatFlatModifier(UNIT_MOD_HEALTH, BASE_VALUE, float(unit->GetMaxHealth()) * (multiplier - 1), true);
+    unit->SetFullHealth();
+    if (role == Commander)
+        unit->SetRegenerateHealth(false);
+    if (post)
+    {
+        unit->AI()->SetData(1, post);
+        unit->SetObjectScale(unit->GetObjectScale() * (post == 1 ? 1.45f : 1.2f));
+    }
     unit->setActive(true);
     return unit;
 }
@@ -1270,19 +1353,19 @@ bool Reinforce(Map* map, unsigned side, unsigned count)
         if (std::find(army.troops.begin(), army.troops.end(), guid) == army.troops.end())
             guid.Clear();
     unsigned first = army.nextSlot;
-    for (unsigned i = 0; i < Limit && count && army.troops.size() < Limit; ++i)
+    for (unsigned i = 0; i < Limit && count; ++i)
     {
         unsigned slot = (first + i) % Limit;
         Role role = Formation[slot];
         if (!army.slots[slot].IsEmpty())
             continue;
         Position pos;
-        if (!Ground(map, pos, army.base.GetPositionX() + direction * (14.0f - 4.0f * (slot / 4)),
-            Y + (float(slot % 4) - 1.5f) * 3.5f, army.base.GetOrientation()))
+        if (!Ground(map, pos, army.base.GetPositionX() + direction * (76.0f - 4.0f * (slot / 8)),
+            Y + (float(slot % 8) - 3.5f) * 3.5f, army.base.GetOrientation()))
             return false;
         Appearance look = PickLook(army, side, slot);
         uint32 entry = Entries[role][side];
-        if (look.display)
+        if (look.display && slot < SlotsPerSide / 2)
         {
             uint32 recruit = FirstRecruit + side * SlotsPerSide + slot * 2 + look.sex;
             CreatureTemplate const* info = sObjectMgr->GetCreatureTemplate(recruit);
@@ -1299,6 +1382,105 @@ bool Reinforce(Map* map, unsigned side, unsigned count)
         army.slots[slot] = unit->GetGUID();
         army.looks[slot] = look;
         army.troops.push_back(unit->GetGUID());
+    }
+    return true;
+}
+
+// Defenders and temporary reserves share cleanup/targeting with the field
+// army but never consume marching slots or count towards siege pressure.
+Creature* Station(Map* map, unsigned side, float forward, float lateral, unsigned kind)
+{
+    Army& army = War.armies[side];
+    Position pos;
+    if (!Ground(map, pos, army.base.GetPositionX() + (side ? -forward : forward),
+        Y + lateral, army.base.GetOrientation()))
+        return nullptr;
+    Creature* c = Spawn(map, Entries[Warrior][side], pos, {}, kind);
+    if (c)
+        army.troops.push_back(c->GetGUID());
+    return c;
+}
+
+bool MaintainPosts(Map* map, unsigned side)
+{
+    Army& army = War.armies[side];
+    army.officers = army.guards = 0;
+    for (unsigned i = 0; i < Defenders; ++i)
+    {
+        Post& post = army.posts[i];
+        bool officer = i < Officers;
+        Creature* c = post.guid.IsEmpty() ? nullptr : map->GetCreature(post.guid);
+        if (!c || !c->IsAlive())
+        {
+            if (!post.guid.IsEmpty())
+            {
+                post.killedAt = War.remaining;
+                post.guid.Clear();
+            }
+            if (post.killedAt && post.killedAt - War.remaining < (officer ? 180000u : 120000u))
+                continue;
+            unsigned column = i % 4;
+            c = Station(map, side, officer ? 40.0f : (i < 8 ? 12.0f : -5.0f),
+                (float(column) - 1.5f) * (officer ? 9.0f : 6.0f), officer ? 1 : 2);
+            if (!c)
+                return false;
+            post.guid = c->GetGUID();
+            post.killedAt = 0;
+        }
+        if (officer)
+            ++army.officers;
+        else
+            ++army.guards;
+    }
+    return true;
+}
+
+bool UpdateSiege(Map* map, unsigned side, Creature* boss)
+{
+    Army& army = War.armies[side];
+    army.attackers = 0;
+    for (ObjectGuid guid : War.armies[1 - side].slots)
+        if (!guid.IsEmpty())
+            if (Creature* c = map->GetCreature(guid))
+                if (c->IsAlive() && c->IsInWorld() && Inside(c) && !c->GetCharmerOrOwnerPlayerOrPlayerItself()
+                    && boss->GetExactDist(*c) <= 25.0f)
+                    ++army.attackers;
+
+    bool wasOpen = army.siege.open;
+    army.siege.Sample(!army.officers && army.guards <= 2 && army.attackers >= 5, War.remaining);
+    if (wasOpen != army.siege.open)
+    {
+        if (army.siege.open)
+            boss->RemoveUnitFlag(UNIT_FLAG_NON_ATTACKABLE);
+        else
+        {
+            boss->SetUnitFlag(UNIT_FLAG_NON_ATTACKABLE);
+            boss->CombatStop(true);
+            army.threatAt = 0;
+            War.lastHit.erase(army.leader);
+        }
+        Announce(map, std::string(side ? "호드" : "얼라이언스") +
+            (army.siege.open ? " 사령관 보호 해제!" : " 사령관 보호 복구!"));
+    }
+
+    constexpr float thresholds[] = {75, 50, 25, 10};
+    while (army.phase < 4 && boss->GetHealthPct() <= thresholds[army.phase])
+    {
+        ++army.phase;
+        if (army.phase == 1 || army.phase == 3)
+        {
+            for (unsigned i = 0; i < 6; ++i)
+                if (!Station(map, side, army.phase == 1 ? 6.0f : -9.0f, (float(i) - 2.5f) * 4.0f, 2))
+                    return false;
+        }
+        else if (army.phase == 2)
+        {
+            boss->CastSpell(boss, ShieldWall, true);
+            if (AreaReady(ThunderClap))
+                boss->CastSpell(boss, ThunderClap, true);
+        }
+        else
+            boss->CastSpell(boss, Enrage, true);
     }
     return true;
 }
@@ -1468,12 +1650,12 @@ void Start(Map* map)
         if (!c)
             return Finish(map, "진영전 시작 실패 - 사령관 소환 오류");
         army.leader = c->GetGUID();
-        if (!Reinforce(map, side, Limit))
+        if (!MaintainPosts(map, side) || !Reinforce(map, side, Limit))
             return Finish(map, "진영전 시작 실패 - 병력 소환 오류");
     }
     War.running = true;
-    Announce(map, "힐스브래드 진영전 시작! 상대 사령관을 처치하세요.");
-    sWorld->SendGlobalText("[힐스브래드] 진영전 시작! 상대 사령관을 처치하세요.", nullptr);
+    Announce(map, "부관 4명과 근위병 6명 이상을 처치하고 아군 야전 병력 5명 이상을 적 사령관 25야드 안에 10초간 유지하세요.");
+    sWorld->SendGlobalText("[힐스브래드] 진영전 시작! 부관 4명과 근위병 6명 이상 처치 후 적 사령관 25야드 내 아군 야전 병력 5명 이상을 10초간 유지하세요.", nullptr);
 }
 
 // Unix days shifted by nine hours: independent of the host timezone.
@@ -1556,7 +1738,9 @@ std::string TroopStatus(Map* map, Army const& army)
     for (ObjectGuid guid : army.troops)
         if (Creature* c = map->GetCreature(guid))
             ++counts[RoleOf(c->GetEntry())];
-    return std::to_string(army.troops.size()) + " (전사 " + std::to_string(counts[Warrior]) +
+    return std::to_string(army.troops.size()) + " [부관 " + std::to_string(army.officers) +
+        " 근위 " + std::to_string(army.guards) + " 적 진입 " + std::to_string(army.attackers) +
+        "/5] (수비대 포함 전사 " + std::to_string(counts[Warrior]) +
         " 도적 " + std::to_string(counts[Rogue]) + " 사냥꾼 " + std::to_string(counts[Hunter]) +
         " 마법사 " + std::to_string(counts[Mage]) + " 사제 " + std::to_string(counts[Priest]) + ")";
 }
@@ -1652,6 +1836,8 @@ public:
                     c->DespawnOrUnsummon();
                 return true;
             }), troops.end());
+            if (!MaintainPosts(map, side) || !UpdateSiege(map, side, side ? h : a))
+                return Finish(map, "진영전 중단 - 본진 수비대 소환 오류");
             if (!War.wave && !Reinforce(map, side, Reinforcements))
                 return Finish(map, "진영전 중단 - 지원군 소환 오류");
         }
