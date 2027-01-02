@@ -9,9 +9,11 @@
 #include <atomic>
 #include <exception>
 #include <string>
-#include <thread>
+#include <chrono>
+#include <future>
+#include <utility>
 #include <mutex>
-#include <unordered_set>
+#include <unordered_map>
 
 namespace
 {
@@ -23,12 +25,66 @@ namespace
     static constexpr uint32 MAIL_FCM_LIMIT = 50;
     static constexpr uint8 MAIL_CHECK_MASK_READ_SQL = 1;
 
-    std::mutex g_LoginLock;
-    std::unordered_set<uint32> g_PendingLogins;
-    // Only the single mail worker accesses the cursor. Failed rows are
-    // revisited on the next pass without starving newer messages.
+    // Player GUID counters are nonzero. Reserve zero for the single mail scan.
+    constexpr uint32 MailJob = 0;
     uint32 g_MailCursor = 0;
-    std::atomic_bool g_MailArrivalFcmRunning{ false };
+    std::atomic_bool g_Stopping{ false };
+    std::mutex g_JobsLock;
+    std::unordered_map<uint32, std::future<void>> g_Jobs;
+
+    template<class Work>
+    void QueueFcmJob(uint32 key, Work work)
+    {
+        std::lock_guard<std::mutex> guard(g_JobsLock);
+        if (g_Stopping)
+            return;
+
+        for (auto it = g_Jobs.begin(); it != g_Jobs.end();)
+        {
+            if (it->second.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
+                it = g_Jobs.erase(it);
+            else
+                ++it;
+        }
+
+        if (!g_Jobs.try_emplace(key).second)
+            return;
+
+        try
+        {
+            g_Jobs.at(key) = std::async(std::launch::async, [work = std::move(work), key]()
+            {
+                try
+                {
+                    if (!g_Stopping)
+                        work();
+                }
+                catch (...)
+                {
+                    TC_LOG_ERROR("custom", "FCM job {} failed", key);
+                }
+            });
+        }
+        catch (std::exception const& ex)
+        {
+            g_Jobs.erase(key);
+            TC_LOG_ERROR("custom", "Cannot start FCM job {} ({})", key, ex.what());
+        }
+    }
+
+    void StopFcmJobs()
+    {
+        decltype(g_Jobs) pending;
+        {
+            std::lock_guard<std::mutex> guard(g_JobsLock);
+            g_Stopping = true;
+            pending.swap(g_Jobs);
+        }
+
+        // Finish in-flight requests and their DB writes before StopDB closes the pools.
+        for (auto& job : pending)
+            job.second.wait();
+    }
 
     std::string SqlEscape(std::string const& value)
     {
@@ -81,6 +137,9 @@ namespace
 
         do
         {
+            if (g_Stopping)
+                return;
+
             uint32 targetAccountId = result->Fetch()[0].GetUInt32();
 
             if (!SendAccountFcmAndWait(FRIEND_FCM_CATEGORY_ID, "친구 접속 알림",
@@ -110,18 +169,10 @@ namespace
         uint32 loginCharacterGuid = uint32(player->GetGUID().GetCounter());
         std::string characterName = player->GetName();
 
-        {
-            std::lock_guard<std::mutex> guard(g_LoginLock);
-            if (!g_PendingLogins.insert(loginCharacterGuid).second)
-                return;
-        }
-
-        std::thread([loginAccountId, loginCharacterGuid, characterName]()
+        QueueFcmJob(loginCharacterGuid, [loginAccountId, loginCharacterGuid, characterName]()
         {
             NotifyFriendAccountsBackground(loginAccountId, loginCharacterGuid, characterName);
-            std::lock_guard<std::mutex> guard(g_LoginLock);
-            g_PendingLogins.erase(loginCharacterGuid);
-        }).detach();
+        });
     }
 
     void RunArrivedMailFcmBackground()
@@ -158,6 +209,9 @@ namespace
         {
             do
             {
+                if (g_Stopping)
+                    return;
+
                 Field* fields = result->Fetch();
 
                 uint32 mailId = fields[0].GetUInt32();
@@ -186,20 +240,6 @@ namespace
 
         if (processed < MAIL_FCM_LIMIT)
             g_MailCursor = 0;
-        g_MailArrivalFcmRunning.store(false);
-    }
-
-    void QueueArrivedMailFcmBackground()
-    {
-        bool expected = false;
-
-        if (!g_MailArrivalFcmRunning.compare_exchange_strong(expected, true))
-            return;
-
-        std::thread([]()
-        {
-            RunArrivedMailFcmBackground();
-        }).detach();
     }
 }
 
@@ -219,6 +259,11 @@ class custom_mail_arrival_fcm_worldscript : public WorldScript
 public:
     custom_mail_arrival_fcm_worldscript() : WorldScript("custom_mail_arrival_fcm_worldscript") { }
 
+    void OnShutdown() override
+    {
+        StopFcmJobs();
+    }
+
     void OnUpdate(uint32 diff) override
     {
         if (_timer > diff)
@@ -228,7 +273,7 @@ public:
         }
 
         _timer = MAIL_FCM_INTERVAL_MS;
-        QueueArrivedMailFcmBackground();
+        QueueFcmJob(MailJob, RunArrivedMailFcmBackground);
     }
 
 private:
