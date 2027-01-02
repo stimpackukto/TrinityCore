@@ -325,6 +325,8 @@ static Creature* GetPlayerControlledRacer(Player* player)
 
 static void ResetDeathRace()
 {
+    // The scheduler is paused while idle. Do not carry queued tasks into the next race.
+    g_DeathRaceScheduler.CancelAll();
     g_DeathRace.phase = DEATH_RACE_IDLE;
     g_DeathRace.waitingStartedAt = 0;
     g_DeathRace.raceStartsAt = 0;
@@ -713,7 +715,9 @@ static void ScheduleMonitorLoop()
         }
 
         MonitorRaceTick();
-        context.Repeat(Milliseconds(DEATH_RACE_CHECK_INTERVAL_MS));
+        // The tick may have ended the race after this task was popped from the queue.
+        if (g_DeathRace.phase == DEATH_RACE_RUNNING)
+            context.Repeat(Milliseconds(DEATH_RACE_CHECK_INTERVAL_MS));
     });
 }
 
