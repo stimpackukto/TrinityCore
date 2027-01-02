@@ -26,7 +26,7 @@
 void BIH::buildHierarchy(std::vector<uint32> &tempTree, buildData &dat, BuildStats &stats)
 {
     // create space for the first node
-    tempTree.push_back(uint32(3 << 30)); // dummy leaf
+    tempTree.push_back((3u << 30)); // dummy leaf
     tempTree.insert(tempTree.end(), 2, 0);
     //tempTree.add(0);
 
@@ -118,7 +118,7 @@ void BIH::subdivide(int left, int right, std::vector<uint32> &tempTree, buildDat
                 tempTree.push_back(0);
                 // write bvh2 clip node
                 stats.updateInner();
-                tempTree[nodeIndex + 0] = (axis << 30) | (1 << 29) | nextIndex;
+                tempTree[nodeIndex + 0] = (uint32(axis) << 30) | (1u << 29) | nextIndex;
                 tempTree[nodeIndex + 1] = floatToRawIntBits(nodeL);
                 tempTree[nodeIndex + 2] = floatToRawIntBits(nodeR);
                 // update nodebox and recurse
@@ -184,14 +184,14 @@ void BIH::subdivide(int left, int right, std::vector<uint32> &tempTree, buildDat
                     // create a node with a left child
                     // write leaf node
                     stats.updateInner();
-                    tempTree[nodeIndex + 0] = (prevAxis << 30) | nextIndex;
+                    tempTree[nodeIndex + 0] = (uint32(prevAxis) << 30) | nextIndex;
                     tempTree[nodeIndex + 1] = floatToRawIntBits(prevClip);
                     tempTree[nodeIndex + 2] = floatToRawIntBits(G3D::finf());
                 } else {
                     // create a node with a right child
                     // write leaf node
                     stats.updateInner();
-                    tempTree[nodeIndex + 0] = (prevAxis << 30) | (nextIndex - 3);
+                    tempTree[nodeIndex + 0] = (uint32(prevAxis) << 30) | (nextIndex - 3);
                     tempTree[nodeIndex + 1] = floatToRawIntBits(-G3D::finf());
                     tempTree[nodeIndex + 2] = floatToRawIntBits(prevClip);
                 }
@@ -223,7 +223,7 @@ void BIH::subdivide(int left, int right, std::vector<uint32> &tempTree, buildDat
     }
     // write leaf node
     stats.updateInner();
-    tempTree[nodeIndex + 0] = (axis << 30) | nextIndex;
+    tempTree[nodeIndex + 0] = (uint32(axis) << 30) | nextIndex;
     tempTree[nodeIndex + 1] = floatToRawIntBits(clipL);
     tempTree[nodeIndex + 2] = floatToRawIntBits(clipR);
     // prepare L/R child boxes
